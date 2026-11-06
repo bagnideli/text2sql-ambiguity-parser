@@ -35,5 +35,8 @@ jobs:
       - name: Check formatting
         run: uv run --locked --no-sync ruff format --check .
 
+      - name: Test corpus and review application
+        run: uv run --locked --no-sync pytest -q
+
       - name: Check package build
         run: uv build

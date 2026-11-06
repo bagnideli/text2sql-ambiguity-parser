@@ -1,0 +1,294 @@
+"""Общие проверки связности, происхождения, разметки и готовности корпуса.
+
+Диагностика проверяет формальные условия и указывает спорные совпадения. Она
+не доказывает смысловую правильность разметки и не заменяет содержательное ревью.
+"""
+
+import json
+import re
+from collections import Counter
+from datetime import datetime
+
+from .models import Corpus, Diagnostic, Record
+from .paths import Paths, rule_filename, safe_relative
+from .source_refs import locate, verify_hashes
+
+
+def validate(corpus: Corpus, paths: Paths, *, deep: bool = False) -> list[Diagnostic]:
+    """Проверить все редакции и реестры, не изменяя корпус.
+
+    deep дополнительно читает исходные записи и проверяет хеши материалов.
+    Этот режим дороже обычной проверки готовности, особенно для больших архивов.
+    """
+    findings: list[Diagnostic] = []
+
+    def emit(code: str, path: str, message: str, severity: str = "error") -> None:
+        findings.append(Diagnostic(severity=severity, code=code, path=path, message=message))
+
+    def unique(values: list, path: str) -> None:
+        for value, count in Counter(values).items():
+            if count > 1:
+                emit("duplicate_id", path, f"Повтор идентификатора {value}.")
+
+    unique([(r.record_id, r.revision) for r in corpus.records], "records")
+    unique([f.family_id for f in corpus.families], "families")
+    unique([s.schema_id for s in corpus.schemas], "schemas")
+    unique([s.source_id for s in corpus.sources.sources], "sources")
+    families = {f.family_id: f for f in corpus.families}
+    sources = {s.source_id: s for s in corpus.sources.sources}
+    schemas = {s.schema_id: s for s in corpus.schemas}
+    records = {(r.record_id, r.revision): r for r in corpus.records}
+    for source in corpus.sources.sources:
+        path = f"sources/{source.source_id}"
+        try:
+            safe_relative(paths.project, source.local_root)
+            for entry in source.version.files:
+                safe_relative(paths.project, entry.path)
+        except ValueError as exc:
+            emit("source_path", path, str(exc))
+        if not source.version.files and not source.version.commit:
+            emit("unpinned_source", path, "Нужен полный commit или SHA-256 исходных файлов.")
+        if source.version.commit and not re.fullmatch(r"[a-fA-F0-9]{40,64}", source.version.commit):
+            emit("source_commit", path, "Нужен полный commit/revision, а не имя ветки.")
+        if not source.licenses:
+            emit(
+                "source_license", path, "Укажите условия или явно запишите, что они не установлены."
+            )
+        if deep:
+            try:
+                for message in verify_hashes(paths.project, source):
+                    emit("source_hash", path, message)
+            except ValueError as exc:
+                emit("source_hash", path, str(exc))
+    # Совпадения исходных ситуаций между семьями требуют разбора, а не автослияния.
+    source_situations: dict[str, int] = {}
+    for family in corpus.families:
+        path = f"families/{family.family_id}"
+        unique([ref.ref_id for ref in family.references], path)
+        for ref in family.references:
+            ref_path = f"{path}/references/{ref.ref_id}"
+            if ref.relation_status == "confirmed":
+                identity = json.dumps(
+                    [ref.source_id, ref.file, ref.locator.model_dump()], sort_keys=True
+                )
+                previous_family = source_situations.get(identity)
+                if previous_family is not None and previous_family != family.family_id:
+                    emit(
+                        "shared_source_situation",
+                        ref_path,
+                        f"Тот же исходник указан в семействе {previous_family}. Проверьте, не нужно ли объединить варианты.",
+                        "warning",
+                    )
+                source_situations[identity] = family.family_id
+            if ref.source_id not in sources:
+                emit("source_missing", ref_path, "Версия источника не найдена.")
+                continue
+            try:
+                safe_relative(paths.project, ref.file)
+                if ref.locator.kind == "index" and (
+                    type(ref.locator.value) is not int or ref.locator.value < 0
+                ):
+                    raise ValueError("Индекс должен быть целым числом от нуля.")
+                if ref.locator.kind == "field" and ref.locator.field is None:
+                    raise ValueError("Не задано имя поля локатора.")
+                if deep:
+                    locate(paths.project, sources[ref.source_id], ref)
+            except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+                emit("source_locator", ref_path, str(exc))
+    for schema in corpus.schemas:
+        if not schema.database.strip():
+            emit("empty_schema", f"schemas/{schema.schema_id}", "Описание БД не может быть пустым.")
+        for origin in schema.origins:
+            if origin.source_id not in sources:
+                emit("schema_origin", f"schemas/{schema.schema_id}", "Источник схемы не найден.")
+    histories: dict[int, list[Record]] = {}
+    for record in corpus.records:
+        path = f"records/{record.record_id}/revisions/{record.revision}"
+        histories.setdefault(record.record_id, []).append(record)
+        family = families.get(record.family_id)
+        if family is None:
+            emit("family_missing", path, "Семейство не найдено.")
+        if record.input.context.schema_id not in schemas:
+            emit("schema_missing", path, "Описание схемы не найдено.")
+        try:
+            rule_path = paths.rules / rule_filename(record.metadata.annotation_version)
+            if not rule_path.is_file():
+                emit("rules_missing", path, "Файл указанной версии правил не найден.")
+        except ValueError as exc:
+            emit("rules_version", path, str(exc))
+        references = {ref.ref_id: ref for ref in family.references} if family else {}
+        unique([use.ref_id for use in record.metadata.source_uses], f"{path}/source_uses")
+        for use in record.metadata.source_uses:
+            if use.ref_id not in references:
+                emit("source_use", path, f"ref_id={use.ref_id} отсутствует в семействе.")
+            elif references[use.ref_id].relation_status != "confirmed":
+                emit(
+                    "candidate_used",
+                    path,
+                    "Неподтверждённый родственник указан как использованный.",
+                )
+            if not use.used_for:
+                emit("source_purpose", path, "Укажите назначение использованного источника.")
+        parent = record.metadata.derived_from
+        if parent:
+            key = (parent.record_id, parent.revision)
+            if parent.record_id == record.record_id:
+                emit(
+                    "self_derivation",
+                    path,
+                    "derived_from обозначает другую запись, не её редакцию.",
+                )
+            elif key not in records:
+                emit("parent_missing", path, "Родительская запись/редакция не найдена.")
+            elif records[key].family_id != record.family_id:
+                emit(
+                    "parent_family", path, "Связанные варианты должны находиться в одном семействе."
+                )
+        findings.extend(validate_record(record, path))
+    for record_id, history in histories.items():
+        revisions = sorted(r.revision for r in history)
+        if revisions != list(range(1, max(revisions) + 1)):
+            emit(
+                "revision_gap",
+                f"records/{record_id}",
+                "История должна начинаться с 1 без пропусков.",
+            )
+        if len({r.family_id for r in history}) != 1:
+            emit(
+                "family_changed",
+                f"records/{record_id}",
+                "Редакции одной записи имеют разные семьи.",
+            )
+    # Итеративный обход цепочек происхождения не зависит от предела глубины рекурсии.
+    for start in records:
+        visited = set()
+        key = start
+        while key in records:
+            if key in visited:
+                emit("derivation_cycle", f"records/{start}", "Цикл в derived_from.")
+                break
+            visited.add(key)
+            parent = records[key].metadata.derived_from
+            if parent is None:
+                break
+            key = (parent.record_id, parent.revision)
+    # Сравниваем фактические входы модели: разные ID могут обозначать одинаковую схему.
+    # Для этой диагностики учитываются текущие записи, а не их прежние редакции.
+    seen_inputs: dict[str, Record] = {}
+    for record in corpus.latest():
+        key = record.input.model_copy(deep=True).model_dump()
+        schema = schemas.get(record.input.context.schema_id)
+        key["context"]["schema_id"] = schema.database if schema else record.input.context.schema_id
+        serialized = json.dumps(key, ensure_ascii=False, sort_keys=True)
+        if previous := seen_inputs.get(serialized):
+            equal = previous.target == record.target
+            emit(
+                "duplicate_input" if equal else "conflicting_targets",
+                f"records/{record.record_id}",
+                f"Вход совпадает с записью {previous.record_id}; "
+                + ("проверьте дублирование." if equal else "ответы различаются — нужен разбор."),
+                "warning",
+            )
+        seen_inputs[serialized] = record
+    return findings
+
+
+def validate_record(record: Record, path: str = "record") -> list[Diagnostic]:
+    """Проверить разметку и состояние одной редакции без обращения к другим реестрам.
+
+    Черновик может быть незавершённым, но не должен содержать некорректных координат
+    или противоречивой структуры. Готовность и принятие требуют полных обоснований.
+    """
+    result = []
+    metadata = record.metadata
+    ready = metadata.status in {"ready_for_review", "approved"}
+
+    def error(code: str, message: str, suffix: str = "") -> None:
+        result.append(Diagnostic(severity="error", code=code, path=path + suffix, message=message))
+
+    if ready:
+        if record.target is None:
+            error("unfinished_target", "Незавершённая разметка не готова к ревью.")
+        if not record.input.query.strip() or not metadata.domain.strip():
+            error("incomplete_record", "Заполните запрос и предметную область.")
+        preparation = metadata.preparation
+        if not all(
+            [preparation.method.strip(), preparation.author.strip(), preparation.changes]
+        ) or any(not change.strip() for change in preparation.changes):
+            error(
+                "preparation_missing", "Заполните способ, автора и описание подготовки/изменений."
+            )
+    # null — работа не завершена; [] — отдельный содержательный ответ без проблем.
+    notes = metadata.annotation_notes
+    if record.target is None:
+        if notes.items or notes.clear_rationale is not None:
+            error("unfinished_notes", "Для target=null обоснования должны оставаться пустыми.")
+    elif not record.target:
+        if notes.items:
+            error("clear_notes", "Для [] нет отдельных находок.")
+        if ready and not (notes.clear_rationale or "").strip():
+            error("clear_rationale", "Обоснуйте отсутствие целевых проблем во всём запросе.")
+    else:
+        if notes.clear_rationale is not None:
+            error("unexpected_clear", "Обоснование [] не применяется к непустому ответу.")
+        note_indices = [note.target_index for note in notes.items]
+        if len(set(note_indices)) != len(note_indices):
+            error("duplicate_note", "Повторяется обоснование одной находки.")
+        if any(index >= len(record.target) for index in note_indices):
+            error("note_index", "Обоснование ссылается на отсутствующую находку.")
+        if ready and (
+            set(note_indices) != set(range(len(record.target)))
+            or any(not note.rationale.strip() for note in notes.items)
+        ):
+            error("rationale_missing", "Каждой находке нужно содержательное обоснование.")
+        positions = [(issue.start, issue.end) for issue in record.target]
+        if positions != sorted(positions):
+            error(
+                "finding_order", "Упорядочьте находки по start, затем end вместе с обоснованиями."
+            )
+        seen = set()
+        for index, issue in enumerate(record.target):
+            suffix = f"/target/{index}"
+            if not 0 <= issue.start < issue.end <= len(record.input.query):
+                error("span_bounds", "Недопустимые границы Unicode-фрагмента.", suffix)
+            if not issue.types or len(set(issue.types)) != len(issue.types):
+                error("finding_types", "Нужен непустой набор классов без повторов.", suffix)
+            if issue.location_kind == "anchor" and not (issue.missing_information or "").strip():
+                error(
+                    "missing_information",
+                    "Для якоря опишите необходимое отсутствующее сведение.",
+                    suffix,
+                )
+            if issue.location_kind == "problem_span" and issue.missing_information is not None:
+                error(
+                    "span_information",
+                    "Для problem_span missing_information должен быть null.",
+                    suffix,
+                )
+            # Пересечения допустимы. Запрещён повтор всей находки, а не общие координаты.
+            signature = (
+                issue.start,
+                issue.end,
+                tuple(sorted(issue.types)),
+                issue.location_kind,
+                issue.missing_information,
+            )
+            if signature in seen:
+                error("duplicate_finding", "Одинаковая находка повторяется.", suffix)
+            seen.add(signature)
+    for review in metadata.reviews:
+        try:
+            timestamp = datetime.fromisoformat(review.reviewed_at)
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise ValueError
+        except ValueError:
+            error("review_time", "Укажите дату ревью ISO 8601 с часовым поясом.")
+        if not review.reviewer.strip():
+            error("reviewer_missing", "Укажите проверяющего.")
+        if review.decision in {"needs_revision", "rejected"} and not review.comment.strip():
+            error("review_comment", "Для доработки/отклонения нужна причина.")
+    if metadata.status in {"approved", "needs_revision", "rejected"}:
+        # Полномочия не выводятся из human/llm: approved от LLM разрешён форматом.
+        if not metadata.reviews or metadata.reviews[-1].decision != metadata.status:
+            error("review_status", "Статус должен подтверждаться последним ревью этой редакции.")
+    return result

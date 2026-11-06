@@ -1,0 +1,25 @@
+{
+  "analysis_date": "2026-11-05",
+  "algorithm": "SHA-256",
+  "scope": "Байты всех файлов данных, читаемых EDA: исходные JSON/CSV и четыре файла корпуса с историей и метаданными.",
+  "sha256": {
+    "data/interim/families.jsonl": "cd1034910f160bb897f17900773a000d63adf7d9a2da64bccec4daac375fbc2f",
+    "data/interim/records.jsonl": "079b7b9243406a408ba85f4a5dbb1141311d49072321f7156c1169f3e43df2fc",
+    "data/interim/schemas.jsonl": "f0580df93df996255b77fab4655bd6b88e9eb9d0c84d133ef40c4ab9095d3c46",
+    "data/interim/sources.json": "53aa7a3d0126f65c7ef505c5e54dda9e0df45ff1cc06c7acfc4834e1eea57fdd",
+    "data/raw/AMBROSIA/data/ambrosia.csv": "2457ce3ed8c64b5aa38588e9cefbbcfa6041943bd0b0eecaaa7b50c5c15bfdb0",
+    "data/raw/AmbiQT/benchmark/col-synonyms/train.json": "9f1eb76825d339709eee00cd5f8e9359592c3a6b942367731637149742667215",
+    "data/raw/AmbiQT/benchmark/col-synonyms/validation.json": "c0fbcfbad99999ec79182679483a32add40b90242850fe2703352bd49b828c9b",
+    "data/raw/AmbiQT/benchmark/tbl-agg/train.json": "6c6bd7af0f7664ba0ad74c52802f14b16db57d0cf463eaa66ff52ff265c58691",
+    "data/raw/AmbiQT/benchmark/tbl-agg/validation.json": "9b60d20f519954f90a312023dc05d1e53d04fe93a644602a5b71439570ac1a6e",
+    "data/raw/AmbiQT/benchmark/tbl-split/train.json": "fd59ff4f7e69bee1414cc9b5ff433d542ca2fcb06b0d9991486d89e47762c9cc",
+    "data/raw/AmbiQT/benchmark/tbl-split/validation.json": "063e7bdd89b31193fd941bf4ee066e01c9de79f1aa15224c7827b209e2974c79",
+    "data/raw/AmbiQT/benchmark/tbl-synonyms/train.json": "8e8ef2f0157d306295e8b6b1a250c232af9f0ea8ed228686537d1586110ccd07",
+    "data/raw/AmbiQT/benchmark/tbl-synonyms/validation.json": "665cdd0ddd9a9a430a28c783f9e662fbe10294278b19e03a2dc16301d29bf713",
+    "data/raw/CLAMBSQL/clambsql.json": "7561f972235b791f0cf0a24b2f1fdd66933699c59751edd583c5400fe2aeae67",
+    "data/raw/PAUQ/dataset/pauq_dev.json": "5d86a546345e2f020b2308ea98a754876aa5eab2a26dfcf609c145038dbe42d9",
+    "data/raw/PAUQ/dataset/pauq_train.json": "6ad6d0406a97e75b7665bd5531faffd59550718f8a4ca79e66ffcc26350b7ebc",
+    "data/raw/PAUQ/dataset/zero_return_dev.json": "a75b1ef17dba5460e2d562cdd724454b6b7a5377e6200cbfcf66b18f933ac644",
+    "data/raw/PAUQ/dataset/zero_return_train.json": "f7be9eb0e93b400334026011aa75458c17802aadd7d128c4515820487ce6414d"
+  }
+}

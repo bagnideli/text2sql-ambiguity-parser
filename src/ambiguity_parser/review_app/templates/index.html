@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  {# Каркас страницы и токен текущего процесса; экраны и действия подключаются из app.js. #}
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="corpus-token" content="{{ csrf_token }}">
+  <title>Корпус — подготовка и ревью</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='app.css') }}">
+  <script type="module" src="{{ url_for('static', path='app.js') }}"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#queue"><span class="brand-icon">к</span><span>Корпус<small>Text-to-SQL · рабочая среда</small></span></a>
+    <nav aria-label="Основная навигация">
+      <a href="#queue">Очередь</a><a href="#families">Семейства</a>
+      <a href="#registries">Реестры</a><a href="#checks">Проверки и экспорт</a>
+      <a href="#rules">Правила</a>
+    </nav>
+    <button class="subtle" id="identity-button">Проверяющий</button>
+  </header>
+  <main id="app"><p class="loading">Открываем рабочую среду…</p></main>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <dialog id="identity-dialog">
+    {# Выбранное имя — метаданные ревью, а не подтверждённая внешняя учётная запись. #}
+    <form method="dialog" id="identity-form">
+      <h2>Кто работает с корпусом</h2>
+      <p class="muted">Локальное обозначение автора и проверяющего. Это не вход в учётную запись.</p>
+      <label>Имя человека или точное название модели<input id="reviewer-name" list="reviewer-options" required autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="reviewer-name-hint"></label>
+      <datalist id="reviewer-options"><option value="bagnideli" label="Человек"></option></datalist>
+      <p class="hint" id="reviewer-name-hint">Выберите готовый вариант или введите новый. Использованные имена запоминаются в этом браузере.</p>
+      <label>Тип<select id="reviewer-type"><option value="human">Человек</option><option value="llm">LLM</option></select></label>
+      <div class="actions"><button value="cancel" formnovalidate>Отмена</button><button class="primary" id="identity-save" value="save">Сохранить</button></div>
+    </form>
+  </dialog>
+  <footer>Локальный корпус · редакции сохраняются · исходные данные доступны только для чтения</footer>
+</body>
+</html>

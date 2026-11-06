@@ -30,6 +30,9 @@ main_project_folder.code-workspace
 # Datasets and experiment output
 /data/
 
+# Local lock for the annotation rules registry
+/docs/annotation_rules/.annotation-rules.lock
+
 /artifacts/
 /mlruns/
 /mlartifacts/
@@ -51,3 +54,6 @@ main_project_folder.code-workspace
 *.7z
 *.tar
 *.tar.gz
+
+# Draft docs
+docs/hse_checkpoints/practical_value.docx

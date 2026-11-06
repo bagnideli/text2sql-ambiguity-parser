@@ -5,7 +5,17 @@ description = "Context-aware ambiguity detection in Text-to-SQL queries, focused
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 authors = [{ name = "Вячеслав Масликов" }]
-dependencies = []
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "pydantic>=2.10,<3",
+    "jinja2>=3.1,<4",
+    "filelock>=3.18,<4",
+    "openpyxl>=3.1,<4",
+]
+
+[project.scripts]
+corpus-review = "ambiguity_parser.review_app.app:main"
 
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13"]
@@ -17,12 +27,30 @@ module-name = "ambiguity_parser"
 [dependency-groups]
 dev = [
     "ruff>=0.12,<1",
+    "pytest>=8.3,<10",
+    "httpx>=0.28,<1",
 ]
+eda = [
+    "ipykernel>=6.29,<8",
+    "matplotlib>=3.9,<4",
+    "nbclient>=0.10,<1",
+    "nbformat>=5.10,<6",
+    "pandas>=2.2,<3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
 src = ["src"]
+unsafe-fixes = false
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
