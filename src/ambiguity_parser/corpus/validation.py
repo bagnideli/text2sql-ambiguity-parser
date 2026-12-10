@@ -1,24 +1,90 @@
-"""Общие проверки связности, происхождения, разметки и готовности корпуса.
+"""Проверка связности, происхождения, разметки и готовности корпуса.
 
-Диагностика проверяет формальные условия и указывает спорные совпадения. Она
-не доказывает смысловую правильность разметки и не заменяет содержательное ревью.
+Модуль возвращает Diagnostic с уровнем и местом проблемы. Координаты, ссылки
+и условия готовности проверяются программно. Смысловую корректность записей
+оценивает проверяющий при ревью.
 """
 
 import json
 import re
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime
 
-from .models import Corpus, Diagnostic, Record
+from .export import assemble_input
+from .models import Corpus, Diagnostic, HistoricalRecordInput, HistoricalSchema, Record, SchemaEntry
 from .paths import Paths, rule_filename, safe_relative
 from .source_refs import locate, verify_hashes
 
 
-def validate(corpus: Corpus, paths: Paths, *, deep: bool = False) -> list[Diagnostic]:
-    """Проверить все редакции и реестры, не изменяя корпус.
+def _resolve_schema_replacements(
+    schemas: dict[str, SchemaEntry],
+) -> tuple[dict[str, str | None], list[Diagnostic]]:
+    """Определить актуальный schema_id для каждой известной схемы.
 
-    deep дополнительно читает исходные записи и проверяет хеши материалов.
-    Этот режим дороже обычной проверки готовности, особенно для больших архивов.
+    schemas сопоставляет schema_id актуальным и историческим схемам. Функция проходит цепочки
+    superseded_by. Возвращает отображение исходного ID в конечный и список
+    диагностики. Для цепочки с циклом или отсутствующим звеном результат
+    сопоставления равен None.
+    """
+    resolved: dict[str, str | None] = {}
+    diagnostics: list[Diagnostic] = []
+    for schema_id in schemas:
+        chain: set[str] = set()
+        current = schema_id
+        while current not in resolved:
+            successor = schemas[current].superseded_by
+            if successor is None:
+                resolved[current] = current
+                break
+            if successor not in schemas:
+                diagnostics.append(
+                    Diagnostic(
+                        severity="error",
+                        code="schema_successor_missing",
+                        path=f"schemas/{current}/superseded_by",
+                        message=f"Заменяющая схема «{successor}» для «{current}» не найдена.",
+                    )
+                )
+                resolved[current] = None
+                break
+            if current in chain:
+                diagnostics.append(
+                    Diagnostic(
+                        severity="error",
+                        code="schema_successor_cycle",
+                        path=f"schemas/{current}/superseded_by",
+                        message=f"Цикл в цепочке замены схемы «{current}».",
+                    )
+                )
+                resolved[current] = None
+                break
+            chain.add(current)
+            current = successor
+        for previous in chain:
+            resolved[previous] = resolved[current]
+    return resolved, diagnostics
+
+
+def validate(
+    corpus: Corpus,
+    paths: Paths,
+    *,
+    deep: bool = False,
+    new_records: Sequence[Record] = (),
+    new_schemas: Sequence[SchemaEntry] = (),
+) -> list[Diagnostic]:
+    """Проверить все редакции корпуса и связи с реестрами и правилами.
+
+    corpus — состояние в памяти, paths задаёт корень проекта для файлов правил
+    и исходных материалов. Проверяет ID, историю, схемы, источники и формальные
+    условия разметки. new_records перечисляет редакции из новой партии, для
+    которых также требуется актуальная схема. new_schemas перечисляет схемы
+    партии, для которых обязателен формат с DDL. При deep=True читаются
+    исходные записи и проверяются закреплённые SHA-256.
+
+    Возвращает список Diagnostic с ошибками и предупреждениями. Состояние corpus
+    и файлов при проверке сохраняется.
     """
     findings: list[Diagnostic] = []
 
@@ -26,6 +92,7 @@ def validate(corpus: Corpus, paths: Paths, *, deep: bool = False) -> list[Diagno
         findings.append(Diagnostic(severity=severity, code=code, path=path, message=message))
 
     def unique(values: list, path: str) -> None:
+        """Добавить диагностику для повторяющихся значений в одном разделе path."""
         for value, count in Counter(values).items():
             if count > 1:
                 emit("duplicate_id", path, f"Повтор идентификатора {value}.")
@@ -95,12 +162,28 @@ def validate(corpus: Corpus, paths: Paths, *, deep: bool = False) -> list[Diagno
                     locate(paths.project, sources[ref.source_id], ref)
             except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
                 emit("source_locator", ref_path, str(exc))
+    imported_schema_ids = {schema.schema_id for schema in new_schemas}
     for schema in corpus.schemas:
-        if not schema.database.strip():
-            emit("empty_schema", f"schemas/{schema.schema_id}", "Описание БД не может быть пустым.")
+        if isinstance(schema, HistoricalSchema):
+            text = schema.database
+            if schema.schema_id in imported_schema_ids:
+                emit(
+                    "historical_schema",
+                    f"schemas/{schema.schema_id}",
+                    "Для новой схемы укажите SQL в поле ddl.",
+                )
+        else:
+            text = schema.ddl
+        if not text.strip():
+            emit("empty_schema", f"schemas/{schema.schema_id}", "Схема БД не может быть пустой.")
         for origin in schema.origins:
             if origin.source_id not in sources:
                 emit("schema_origin", f"schemas/{schema.schema_id}", "Источник схемы не найден.")
+    replacements, replacement_diagnostics = _resolve_schema_replacements(schemas)
+    findings.extend(replacement_diagnostics)
+    latest = corpus.latest()
+    current_keys = {(r.record_id, r.revision) for r in latest}
+    current_keys.update((r.record_id, r.revision) for r in new_records)
     histories: dict[int, list[Record]] = {}
     for record in corpus.records:
         path = f"records/{record.record_id}/revisions/{record.revision}"
@@ -108,8 +191,28 @@ def validate(corpus: Corpus, paths: Paths, *, deep: bool = False) -> list[Diagno
         family = families.get(record.family_id)
         if family is None:
             emit("family_missing", path, "Семейство не найдено.")
-        if record.input.context.schema_id not in schemas:
-            emit("schema_missing", path, "Описание схемы не найдено.")
+        schema_id = record.input.schema_id
+        schema = schemas.get(schema_id)
+        historical = isinstance(record.input, HistoricalRecordInput)
+        if schema is None:
+            emit("schema_missing", path, "Схема БД не найдена.")
+        elif historical != isinstance(schema, HistoricalSchema):
+            emit("schema_format", path, "Формат схемы должен соответствовать формату входа.")
+        elif (record.record_id, record.revision) in current_keys:
+            successor = replacements[schema_id]
+            if historical:
+                emit(
+                    "historical_input",
+                    f"{path}/input",
+                    "Для актуальной или импортируемой редакции используйте DDL и единый контекст.",
+                )
+            if successor is not None and successor != schema_id:
+                emit(
+                    "schema_superseded",
+                    f"{path}/input/schema_id",
+                    f"Схема «{schema_id}» заменена на «{successor}». "
+                    "Выберите актуальную схему и проверьте разметку.",
+                )
         try:
             rule_path = paths.rules / rule_filename(record.metadata.annotation_version)
             if not rule_path.is_file():
@@ -175,11 +278,13 @@ def validate(corpus: Corpus, paths: Paths, *, deep: bool = False) -> list[Diagno
     # Сравниваем фактические входы модели: разные ID могут обозначать одинаковую схему.
     # Для этой диагностики учитываются текущие записи, а не их прежние редакции.
     seen_inputs: dict[str, Record] = {}
-    for record in corpus.latest():
-        key = record.input.model_copy(deep=True).model_dump()
-        schema = schemas.get(record.input.context.schema_id)
-        key["context"]["schema_id"] = schema.database if schema else record.input.context.schema_id
-        serialized = json.dumps(key, ensure_ascii=False, sort_keys=True)
+    for record in latest:
+        schema = schemas.get(record.input.schema_id)
+        if schema is None or (
+            isinstance(record.input, HistoricalRecordInput) != isinstance(schema, HistoricalSchema)
+        ):
+            continue
+        serialized = json.dumps(assemble_input(record, corpus), ensure_ascii=False, sort_keys=True)
         if previous := seen_inputs.get(serialized):
             equal = previous.target == record.target
             emit(
@@ -194,16 +299,22 @@ def validate(corpus: Corpus, paths: Paths, *, deep: bool = False) -> list[Diagno
 
 
 def validate_record(record: Record, path: str = "record") -> list[Diagnostic]:
-    """Проверить разметку и состояние одной редакции без обращения к другим реестрам.
+    """Проверить формальные условия разметки и ревью одной редакции.
 
-    Черновик может быть незавершённым, но не должен содержать некорректных координат
-    или противоречивой структуры. Готовность и принятие требуют полных обоснований.
+    record — подготовленная модель Record. path задаёт префикс места проверки
+    в диагностике. Функция проверяет координаты, обоснования, порядок находок,
+    форму ревью и соответствие статусу. Для ready_for_review и approved нужны
+    завершённая разметка и содержательные обоснования.
+
+    Возвращает список ошибок этой редакции. Проверка ссылок на схемы, семейства
+    и другие записи выполняется в validate.
     """
     result = []
     metadata = record.metadata
     ready = metadata.status in {"ready_for_review", "approved"}
 
     def error(code: str, message: str, suffix: str = "") -> None:
+        """Записать ошибку текущей редакции с уточнением пути через suffix."""
         result.append(Diagnostic(severity="error", code=code, path=path + suffix, message=message))
 
     if ready:
@@ -251,8 +362,6 @@ def validate_record(record: Record, path: str = "record") -> list[Diagnostic]:
             suffix = f"/target/{index}"
             if not 0 <= issue.start < issue.end <= len(record.input.query):
                 error("span_bounds", "Недопустимые границы Unicode-фрагмента.", suffix)
-            if not issue.types or len(set(issue.types)) != len(issue.types):
-                error("finding_types", "Нужен непустой набор классов без повторов.", suffix)
             if issue.location_kind == "anchor" and not (issue.missing_information or "").strip():
                 error(
                     "missing_information",
@@ -269,7 +378,7 @@ def validate_record(record: Record, path: str = "record") -> list[Diagnostic]:
             signature = (
                 issue.start,
                 issue.end,
-                tuple(sorted(issue.types)),
+                issue.type,
                 issue.location_kind,
                 issue.missing_information,
             )

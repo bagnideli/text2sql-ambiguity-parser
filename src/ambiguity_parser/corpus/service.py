@@ -1,7 +1,8 @@
-"""Единые операции изменения корпуса для интерфейса и программной подготовки.
+"""Предметные операции с корпусом для приложения ревью и скриптов.
 
-Каждая операция перечитывает состояние под блокировкой и проверяет ожидаемый
-отпечаток перед изменением. HTTP-обработчики не дублируют эти предметные правила.
+Здесь реализованы сохранение редакций, ревью, правка реестров, публикация
+правил и импорт партий. Изменяющие операции проверяют отпечаток актуального
+состояния и используют одну блокировку хранилища.
 """
 
 from typing import Literal
@@ -15,15 +16,27 @@ from .validation import validate
 
 
 class CorpusValidationError(ValueError):
-    """Нарушение обязательных условий с диагностикой для интерфейса и скриптов."""
+    """Ошибки предметной проверки блокируют запись корпуса.
+
+    diagnostics содержит список ошибок и предупреждений, который можно
+    показать пользователю или обработать в скрипте.
+    """
 
     def __init__(self, diagnostics: list[Diagnostic]):
+        """Сохранить результаты проверки diagnostics вместе с общим сообщением ошибки."""
         self.diagnostics = diagnostics
         super().__init__("Корпус не прошёл обязательные проверки.")
 
 
 def ensure_valid(corpus: Corpus, store: Store, *, deep: bool = False) -> list[Diagnostic]:
-    """Проверить структуру и инварианты; ошибки блокируют запись, предупреждения возвращаются."""
+    """Повторно проверить структуру corpus и формальные правила корпуса.
+
+    store предоставляет пути для проверки реестров, правил и источников.
+    При deep=True сверяются исходные файлы и локаторы. Если проверка находит
+    блокирующие ошибки, выбрасывает CorpusValidationError со всей диагностикой.
+    При успехе возвращает список оставшихся предупреждений. Структурные
+    ошибки передаются из Pydantic.
+    """
     # Скрипт может изменить модель после создания, минуя первоначальную проверку.
     # Поэтому перед записью проверяется фактическое содержимое, а не только тип объекта.
     Corpus.model_validate(corpus.model_dump(warnings=False))
@@ -34,13 +47,24 @@ def ensure_valid(corpus: Corpus, store: Store, *, deep: bool = False) -> list[Di
 
 
 class CorpusService:
-    """Жизненный цикл записей, реестров и правил без зависимости от веб-интерфейса."""
+    """Управляет жизненным циклом записей, реестров и правил поверх Store.
+
+    Вызывающий код передаёт expected из последнего чтения. Сервис сверяет
+    его перед изменением и проверяет новое состояние перед сохранением.
+    Предварительный просмотр импорта возвращает диагностику собранной партии.
+    """
 
     def __init__(self, store: Store):
+        """Связать предметные операции с конкретным экземпляром store."""
         self.store = store
 
     def initialize(self, expected: str) -> None:
-        """Создать файлы корпуса без сброса данных; правила уже находятся в docs."""
+        """Создать рабочие файлы корпуса, сохранив существующие данные.
+
+        expected — отпечаток, полученный при чтении хранилища. Операция проверяет
+        состояние под блокировкой и записывает четыре файла. Правила используются
+        из общего каталога проекта.
+        """
         with self.store.locked():
             self.store.require_token(expected)
             corpus = self.store.load()
@@ -48,11 +72,16 @@ class CorpusService:
             self.store.commit(corpus)
 
     def save_record(self, record: Record, expected: str, review: Review | None = None) -> None:
-        """Добавить запись или следующую полную редакцию без наследования старых ревью.
+        """Сохранить первую или очередную полную редакцию record.
 
-        При переданном review исправление и решение сохраняются одной операцией.
-        Прежние редакции не перезаписываются; для простого ревью или смены готовности
-        служат отдельные методы без увеличения revision.
+        У новой записи revision начинается с 1. У существующей записи номер
+        увеличивается на один, а family_id сохраняется. Внешняя новая редакция
+        приходит без ревью и в статусе draft или ready_for_review. При наличии review
+        сервис записывает решение вместе с новой редакцией. expected должен быть
+        актуальным отпечатком корпуса.
+
+        После проверки новая редакция добавляется к истории. При несовпадении
+        отпечатка или номера редакции выбрасывается ConflictError.
         """
         record = Record.model_validate(record.model_dump(warnings=False))
         with self.store.locked():
@@ -89,7 +118,12 @@ class CorpusService:
             self.store.commit(corpus)
 
     def review(self, record_id: int, revision: int, review: Review, expected: str) -> None:
-        """Добавить решение к текущей редакции, сохранив предыдущие проверки этой редакции."""
+        """Добавить решение review к актуальной редакции записи.
+
+        record_id и revision указывают на редактируемую запись. expected — отпечаток
+        прочитанного корпуса. При успехе сохраняет решение в истории ревью этой
+        редакции и выставляет статус из review.decision.
+        """
         with self.store.locked():
             self.store.require_token(expected)
             corpus = self.store.load()
@@ -106,7 +140,12 @@ class CorpusService:
         status: Literal["draft", "ready_for_review"],
         expected: str,
     ) -> None:
-        """Изменить готовность без новой редакции; принятие требует отдельного review."""
+        """Перевести актуальную редакцию в draft или ready_for_review.
+
+        record_id и revision выбирают редакцию, expected проверяет состояние
+        хранилища. При успехе сохраняет статус в той же редакции. Решения ревью
+        применяются отдельным методом review.
+        """
         with self.store.locked():
             self.store.require_token(expected)
             corpus = self.store.load()
@@ -117,7 +156,11 @@ class CorpusService:
 
     @staticmethod
     def _current(corpus: Corpus, record_id: int, revision: int) -> Record:
-        """Найти актуальную редакцию и запретить изменение старой через устаревшую форму."""
+        """Вернуть актуальную редакцию для пары record_id и revision.
+
+        Отсутствие записи вызывает ValueError, попытка выбрать предыдущую редакцию
+        вызывает ConflictError.
+        """
         record = next((r for r in corpus.latest() if r.record_id == record_id), None)
         if record is None:
             raise ValueError("Запись не найдена.")
@@ -126,10 +169,16 @@ class CorpusService:
         return record
 
     def save_registry(self, kind: str, value: dict, expected: str) -> None:
-        """Добавить элемент реестра или разрешённое уточнение семейства.
+        """Добавить или обновить элемент выбранного реестра.
 
-        Схемы и закреплённые источники неизменяемы. В семействе можно добавить ссылки,
-        уточнить описание и подтверждение связи, сохранив адреса прежних исходников.
+        kind — families, schemas или sources. value — словарь со структурой
+        соответствующей модели. expected — актуальный отпечаток. Существующий
+        источник закреплён. Для актуальной схемы можно менять связь замены.
+        В семействах можно добавлять ссылки и уточнять статус и заметки прежних
+        ссылок с сохранением их идентификаторов и адресов.
+
+        При изменении элемент и связи с корпусом проверяются в глубоком режиме.
+        При успехе обновлённый реестр сохраняется.
         """
         models = {
             "families": (Family, "family_id"),
@@ -145,23 +194,31 @@ class CorpusService:
             corpus = self.store.load()
             collection = corpus.sources.sources if kind == "sources" else getattr(corpus, kind)
             old = next((row for row in collection if getattr(row, key) == getattr(item, key)), None)
+            if old is not None and kind == "schemas":
+                if not isinstance(old, Schema):
+                    raise ValueError("Схема хранится в истории. Для новой схемы создайте новый ID.")
+                if old.ddl != item.ddl or old.origins != item.origins:
+                    raise ValueError("DDL и происхождение схемы неизменяемы. Создайте новый ID.")
+                metadata = item.model_dump(include={"superseded_by"}, exclude_unset=True)
+                item = old.model_copy(update=metadata)
             if old is not None:
                 if old == item:
                     return
-                if kind != "families":
-                    raise ValueError("Схемы и версии источников неизменяемы. Создайте новый ID.")
-                old_refs = {ref.ref_id: ref for ref in old.references}
-                new_refs = {ref.ref_id: ref for ref in item.references}
-                identity_fields = {"note", "relation_status"}
-                if any(
-                    ref_id not in new_refs
-                    or new_refs[ref_id].model_dump(exclude=identity_fields)
-                    != ref.model_dump(exclude=identity_fields)
-                    for ref_id, ref in old_refs.items()
-                ):
-                    raise ValueError(
-                        "Старые ссылки семейства сохраняются. Добавляйте новые ref_id."
-                    )
+                if kind == "sources":
+                    raise ValueError("Версии источников неизменяемы. Создайте новый ID.")
+                if kind == "families":
+                    old_refs = {ref.ref_id: ref for ref in old.references}
+                    new_refs = {ref.ref_id: ref for ref in item.references}
+                    identity_fields = {"note", "relation_status"}
+                    if any(
+                        ref_id not in new_refs
+                        or new_refs[ref_id].model_dump(exclude=identity_fields)
+                        != ref.model_dump(exclude=identity_fields)
+                        for ref_id, ref in old_refs.items()
+                    ):
+                        raise ValueError(
+                            "Старые ссылки семейства сохраняются. Добавляйте новые ref_id."
+                        )
                 collection[collection.index(old)] = item
             else:
                 collection.append(item)
@@ -169,7 +226,13 @@ class CorpusService:
             self.store.commit(corpus)
 
     def publish_rules(self, version: str, content: str, expected: str) -> None:
-        """Создать неизменяемый выпуск в docs/annotation_rules без изменения записей корпуса."""
+        """Записать новый неизменяемый выпуск правил.
+
+        version задаёт имя отдельного Markdown-файла, content — его текст,
+        expected — отпечаток состояния. Сервис защищает папку правил общей для
+        разных корпусов блокировкой и записывает файл в UTF-8. Пустой текст
+        и уже занятый номер версии отклоняются.
+        """
         if not content.strip():
             raise ValueError("Правила не могут быть пустыми.")
         with self.store.locked():
@@ -184,10 +247,17 @@ class CorpusService:
                 atomic_write(path, (content.rstrip() + "\n").encode("utf-8"))
 
     def import_batch(self, batch: Corpus, expected: str, *, preview: bool) -> list[Diagnostic]:
-        """Добавить партию без перезаписи истории; preview проверяет без сохранения.
+        """Проверить или добавить партию batch к актуальному корпусу.
 
-        Проверяется объединённое состояние: ссылки могут вести и на уже существующие,
-        и на одновременно импортируемые объекты. При применении проверка повторяется.
+        batch задаётся моделью Corpus и может ссылаться на существующие реестры
+        или добавлять новые элементы. Совпадающие идентификаторы реестров или
+        редакций отклоняются. expected — отпечаток до импорта.
+
+        Проверяет формат новой партии и сверяет объединённое состояние
+        с исходными файлами. При preview=True
+        возвращает диагностику, включая ошибки, без записи. При preview=False
+        повторяет проверку, отклоняет блокирующие ошибки и сохраняет партию при
+        успехе. Возвращает список Diagnostic.
         """
         batch = Corpus.model_validate(batch.model_dump(warnings=False))
         with self.store.locked():
@@ -209,7 +279,13 @@ class CorpusService:
             if any((r.record_id, r.revision) in old_keys for r in batch.records):
                 raise ValueError("Импорт не может перезаписывать существующие редакции.")
             corpus.records.extend(batch.records)
-            diagnostics = validate(corpus, self.store.paths, deep=True)
+            diagnostics = validate(
+                corpus,
+                self.store.paths,
+                deep=True,
+                new_records=batch.records,
+                new_schemas=batch.schemas,
+            )
             if not preview:
                 if any(item.severity == "error" for item in diagnostics):
                     raise CorpusValidationError(diagnostics)

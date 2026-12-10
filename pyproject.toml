@@ -38,6 +38,19 @@ eda = [
     "pandas>=2.2,<3",
 ]
 
+ml = [
+    "huggingface-hub>=0.33,<2",
+    "joblib>=1.4,<2",
+    "numpy>=1.26,<3",
+    "onnxruntime>=1.20,<2",
+    "optuna>=4.2,<6",
+    "pymorphy3>=2.0.6,<3",
+    "scikit-learn>=1.6,<2",
+    "scipy>=1.13,<2",
+    "sqlglot>=30.37,<31",
+    "tokenizers>=0.21,<1",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

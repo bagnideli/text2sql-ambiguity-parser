@@ -1,19 +1,52 @@
-"""Сборка модельных примеров без служебных полей и однозначная привязка фрагментов."""
+"""Преобразование рабочего корпуса во входы и эталоны парсера.
 
-from typing import Any
+assemble_input подставляет видимое описание базы, quote переводит координаты
+находки в цитату с окружением. resolve_quote восстанавливает координаты при
+чтении предсказаний и снимков.
+"""
 
-from .models import Corpus, Finding, Record
+from typing import Any, TypedDict
+
+from .models import Corpus, Finding, HistoricalRecordInput, HistoricalSchema, Record, Schema
+
+
+class VisibleInput(TypedDict):
+    """Модельный вход с дословным запросом, DDL и списком доступных сведений."""
+
+    query: str
+    ddl: str
+    context: list[str]
+
+
+class HistoricalVisibleContext(TypedDict):
+    """Видимый контекст архивной редакции с исходным описанием БД."""
+
+    database: str
+    business: str
+    additional: list[str]
+
+
+class HistoricalVisibleInput(TypedDict):
+    """Архивный модельный вход для сверки старых редакций и прогнозов."""
+
+    query: str
+    context: HistoricalVisibleContext
 
 
 class LocalizationError(ValueError):
-    """Пустой фрагмент или отсутствие единственной точной привязки к запросу."""
+    """Недопустимые границы фрагмента, невозможная или неоднозначная обратная привязка."""
 
 
 def resolve_quote(query: str, text: str, prefix: str, suffix: str) -> tuple[int, int]:
-    """Вернуть [start, end) единственного совпадения текста и примыкающего окружения.
+    """Восстановить координаты цитаты с примыкающим окружением.
 
-    Пробелы, регистр и пунктуация значимы. Неоднозначный ответ считается ошибкой:
-    выбирать первое вхождение или возвращать вместо ошибки пустой target нельзя.
+    query — точный исходный запрос, text — непустой фрагмент. prefix должен
+    непосредственно предшествовать фрагменту, suffix — следовать за ним.
+    Пробелы, регистр и пунктуация значимы. Пустое окружение не ограничивает
+    поиск с соответствующей стороны.
+
+    Возвращает пару (start, end) с исключённым end. Пустой text, отсутствие
+    совпадений и несколько подходящих вхождений вызывают LocalizationError.
     """
     if not text:
         raise LocalizationError("Пустой проблемный фрагмент.")
@@ -31,11 +64,15 @@ def resolve_quote(query: str, text: str, prefix: str, suffix: str) -> tuple[int,
 
 
 def quote(query: str, issue: Finding, window: int = 32) -> dict[str, Any]:
-    """Вычислить text/prefix/suffix из координат с проверкой обратной привязки.
+    """Собрать внешний объект находки из query и координат issue.
 
-    Окно задаётся в символах Unicode. Его внешние края расширяются, если попали
-    внутрь буквенно-цифровой последовательности; границы самой находки неизменны.
-    При повторяющемся тексте окно растёт до однозначного восстановления координат.
+    window задаёт начальную ширину окружения с каждой стороны в символах.
+    Внешние границы среза расширяются до конца буквенно-цифровой последовательности.
+    Если цитата ещё неоднозначна, окружение растёт до уникальной привязки.
+
+    Возвращает поля text, prefix, suffix, type, location_kind и
+    missing_information. При неверных границах, неположительном window или
+    невозможности точной обратной привязки выбрасывается LocalizationError.
     """
     if window < 1 or not 0 <= issue.start < issue.end <= len(query):
         raise LocalizationError("Недопустимое окно или границы фрагмента.")
@@ -66,29 +103,39 @@ def quote(query: str, issue: Finding, window: int = 32) -> dict[str, Any]:
         size *= 2
 
 
-def assemble_input(record: Record, corpus: Corpus) -> dict[str, Any]:
-    """Подставить полное описание схемы; ожидается предварительно проверенный корпус.
+def assemble_input(record: Record, corpus: Corpus) -> VisibleInput | HistoricalVisibleInput:
+    """Собрать видимый вход парсера для редакции record.
 
-    Возвращаются только поля модельного входа, без ID реестров, истории и метаданных.
-    Предоставленный контекст сохраняется целиком, без неявного усечения.
+    corpus должен содержать схему редакции. Для актуального формата возвращает
+    query, ddl и context. Для исторической редакции восстанавливает её исходный
+    видимый вход. Форматы редакции и схемы должны совпадать, иначе ValueError.
     """
-    schema = next(s for s in corpus.schemas if s.schema_id == record.input.context.schema_id)
-    return {
-        "query": record.input.query,
-        "context": {
-            "database": schema.database,
-            "business": record.input.context.business,
-            "additional": record.input.context.additional.copy(),
-        },
-    }
+    entry = record.input
+    schema = next(s for s in corpus.schemas if s.schema_id == entry.schema_id)
+    if isinstance(entry, HistoricalRecordInput) and isinstance(schema, HistoricalSchema):
+        return {
+            "query": entry.query,
+            "context": {
+                "database": schema.database,
+                "business": entry.context.business,
+                "additional": entry.context.additional.copy(),
+            },
+        }
+    if not isinstance(entry, HistoricalRecordInput) and isinstance(schema, Schema):
+        return {"query": entry.query, "ddl": schema.ddl, "context": entry.context.copy()}
+    raise ValueError(f"Форматы входа и схемы записи №{record.record_id} различаются.")
 
 
 def export_examples(corpus: Corpus, *, human_only: bool = False) -> list[dict[str, Any]]:
-    """Выгрузить последние принятые редакции из предварительно проверенного корпуса.
+    """Вернуть модельные примеры из предварительно проверенного corpus.
 
-    Сначала выбирается актуальная редакция, затем применяется фильтр approved.
-    Поэтому новый черновик исключает запись из выгрузки даже при старом approved.
-    human_only дополнительно требует человеческого автора последнего ревью.
+    Для каждого record_id выбирает последнюю редакцию. В выгрузку входят
+    редакции со статусом approved, а при human_only=True ещё и с последним
+    ревью человека. Новый черновик исключает старую принятую редакцию
+    из выгрузки.
+
+    Возвращает список словарей input и target. В target находятся объекты
+    парсера с цитатой и окружением или [] для однозначного запроса.
     """
     result = []
     for record in corpus.latest():

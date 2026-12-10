@@ -14,7 +14,7 @@ from ambiguity_parser.corpus.storage import Store
 
 @pytest.fixture
 def project_rules(tmp_path):
-    """Минимальный выпуск правил внутри временного проекта, отдельно от файлов корпуса."""
+    """Создать выпуск 0.1 в tmp_path и вернуть каталог правил временного проекта."""
     rules = tmp_path / "docs" / "annotation_rules"
     rules.mkdir(parents=True)
     (rules / "0.1.md").write_text("# Test annotation rules 0.1\n", encoding="utf-8")
@@ -23,7 +23,11 @@ def project_rules(tmp_path):
 
 @pytest.fixture
 def service(tmp_path, project_rules):
-    """Подготовить настоящий файловый сервис с одной вымышленной семьёй и схемой БД."""
+    """Вернуть файловый CorpusService для отдельного теста.
+
+    Файлы находятся в tmp_path. Сервис инициализирует корпус и импортирует
+    одну вымышленную семью и описание схемы.
+    """
     service = CorpusService(Store(Paths(tmp_path, tmp_path / "data" / "interim")))
     _, token = service.store.read()
     service.initialize(token)
@@ -34,7 +38,7 @@ def service(tmp_path, project_rules):
             "schemas": [
                 {
                     "schema_id": "test_1",
-                    "database": "orders(id, created_at, paid_at)",
+                    "ddl": "CREATE TABLE orders (id INTEGER, created_at TEXT, paid_at TEXT);",
                     "origins": [],
                 }
             ],
@@ -46,10 +50,11 @@ def service(tmp_path, project_rules):
 
 @pytest.fixture
 def record():
-    """Завершённая, но ещё не проверенная запись с одной смысловой неоднозначностью.
+    """Вернуть свежую редакцию 1 с одной смысловой находкой.
 
-    Каждый тест получает собственный объект и может намеренно нарушить отдельное
-    условие, чтобы проверить точную причину отказа без влияния на соседние тесты.
+    Запись использует семью и схему из фикстуры service. Начальный статус —
+    ready_for_review, список ревью пуст. Каждый тест получает независимый
+    объект и может изменить отдельное поле для проверки отказа.
     """
     return Record.model_validate(
         {
@@ -58,14 +63,15 @@ def record():
             "revision": 1,
             "input": {
                 "query": "Покажи недавние заказы",
-                "context": {"schema_id": "test_1", "business": "", "additional": []},
+                "schema_id": "test_1",
+                "context": [],
             },
             "target": [
                 {
                     "start": 7,
                     "end": 15,
                     "location_kind": "problem_span",
-                    "types": ["semantic_ambiguity"],
+                    "type": "semantic_ambiguity",
                     "missing_information": None,
                 }
             ],

@@ -1,7 +1,9 @@
 /**
- * Представление и действия локального интерфейса.
- * Формы собирают команды для API; окончательные проверки, версии и сохранение
- * выполняет серверное ядро корпуса. Браузер не записывает JSONL самостоятельно.
+ * Экраны и действия локального приложения ревью.
+ *
+ * state хранит текущее представление корпуса от сервера. Формы меняют рабочую
+ * копию записи в браузере. Команды сохранения передают данные и отпечаток
+ * состояния серверу, который проверяет и записывает их.
  */
 import {selectionOffsets, slicePoints} from "./quotes.js";
 import {identityChoices, canonicalIdentity, uniqueIdentityMatch} from "./identities.js";
@@ -45,6 +47,7 @@ try { identity = JSON.parse(localStorage.getItem("corpus-reviewer") || "null"); 
 let rememberedIdentities;
 try { rememberedIdentities = JSON.parse(localStorage.getItem("corpus-reviewer-options") || "[]"); } catch { rememberedIdentities = []; }
 
+/** Показать сообщение в полосе уведомлений. Для ошибки время показа больше. */
 function notify(message, error = false) {
   const notice = $("notice");
   notice.textContent = message;
@@ -54,7 +57,13 @@ function notify(message, error = false) {
   notify.timeout = setTimeout(() => { notice.hidden = true; }, error ? 12000 : 4500);
 }
 
-/** Отправить команду с токеном страницы и сохранить различие между ошибкой и пустым ответом. */
+/**
+ * Обратиться к JSON-маршруту /api/path.
+ *
+ * Без body отправляет GET. При переданном body отправляет POST с JSON и токеном
+ * текущей страницы. Возвращает разобранный JSON. Ошибка HTTP или некорректный
+ * JSON отклоняет Promise, а доступная диагностика выводится в открытой панели.
+ */
 async function api(path, body) {
   const response = await fetch(`/api/${path}`, body === undefined ? {} : {
     method: "POST", headers: {"Content-Type":"application/json", "X-Corpus-Token":csrf}, body: JSON.stringify(body)
@@ -63,14 +72,23 @@ async function api(path, body) {
   try { data = await response.json(); }
   catch { throw new Error(`Сервер вернул неожиданный ответ (${response.status}). Проверьте терминал приложения.`); }
   if (!response.ok) {
-    if (data.diagnostics && $("record-diagnostics")) $("record-diagnostics").innerHTML = diagnosticsHTML(data.diagnostics);
-    throw new Error(data.message || data.detail || `Ошибка ${response.status}`);
+    const panel = $("record-diagnostics") || $("registry-diagnostics") || $("import-results");
+    if (data.diagnostics && panel) panel.innerHTML = diagnosticsHTML(data.diagnostics);
+    const diagnostic = data.diagnostics?.find(d=>d.severity === "error");
+    throw new Error(diagnostic?.message || data.message || data.detail || `Ошибка ${response.status}`);
   }
   return data;
 }
 
+/** Загрузить снимок /api/state и заменить локальное состояние state. */
 async function load() { state = await api("state"); }
+/** Отметить несохранённые правки и обновить индикатор формы, если он открыт. */
 function markDirty() { dirty = true; if ($("save-indicator")) $("save-indicator").textContent = "Есть несохранённые изменения"; }
+/**
+ * Вернуть выбранного автора или проверяющего для команды записи.
+ *
+ * Если имя ещё не задано, открывает диалог выбора и прерывает текущую команду.
+ */
 function currentIdentity() {
   if (!identity?.reviewer?.trim()) {
     openIdentityDialog();
@@ -81,6 +99,7 @@ function currentIdentity() {
 function updateIdentityLabel() { $("identity-button").textContent = identity?.reviewer || "Указать проверяющего"; }
 // localStorage хранит предпочтения проверяющего, но не является хранилищем записей корпуса.
 function knownIdentities() { return identityChoices(state?.corpus, rememberedIdentities, identity); }
+/** Обновить подсказки имён для выбранного типа проверяющего. */
 function updateIdentityOptions() {
   $("reviewer-options").replaceChildren(...knownIdentities().filter(item=>item.reviewer_type === val("reviewer-type")).map(item=>{
     const option=document.createElement("option");
@@ -89,6 +108,7 @@ function updateIdentityOptions() {
     return option;
   }));
 }
+/** Открыть диалог с текущим именем и типом или исходными значениями. */
 function openIdentityDialog() {
   $("reviewer-name").value=identity?.reviewer || "";
   $("reviewer-name").setCustomValidity("");
@@ -97,13 +117,18 @@ function openIdentityDialog() {
   $("identity-dialog").showModal();
 }
 
-/** Фильтровать текущие редакции; источник определяется по ссылкам семейства. */
+/**
+ * Вернуть последние редакции, соответствующие фильтрам очереди.
+ *
+ * Класс проверяется по находкам текущей редакции. Для источника учитываются
+ * ссылки её семейства. Поиск использует ID, запрос и заметку варианта.
+ */
 function filteredRecords() {
   return state.latest.filter(r => {
     const family = state.corpus.families.find(f => f.family_id === r.family_id);
     return (!filters.search || `${r.record_id} ${r.input.query} ${r.metadata.variant_note}`.toLowerCase().includes(filters.search.toLowerCase()))
       && (!filters.status || r.metadata.status === filters.status)
-      && (!filters.type || (r.target || []).some(f => f.types.includes(filters.type)))
+      && (!filters.type || (r.target || []).some(f => f.type === filters.type))
       && (!filters.family || String(r.family_id) === filters.family)
       && (!filters.domain || r.metadata.domain === filters.domain)
       && (!filters.source || (family?.references || []).some(ref => ref.source_id === filters.source));
@@ -115,6 +140,7 @@ function setPageTitle(section = "") {
   document.title = section ? `Корпус - ${section}` : defaultTitle;
 }
 
+/** Построить очередь по текущему state с фильтрами и счётчиками записей. */
 function queue() {
   setPageTitle();
   app.innerHTML = heading("Очередь работы", "Подготовка, разметка и ревью — с сохранением редакций и истории ревью.",
@@ -135,28 +161,74 @@ function queue() {
   if (state.initialized) renderQueueRows();
 }
 
+/** Перерисовать результаты очереди по текущим фильтрам без перезагрузки формы. */
 function renderQueueRows() {
   const rows = filteredRecords();
   $("queue-results").innerHTML = `<p class="filter-summary">Показано ${rows.length} из ${state.latest.length} · только последние редакции</p>`
-    + (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Запись</th><th>Запрос</th><th>Разметка</th><th>Статус</th></tr></thead><tbody>${rows.map(r => `<tr><td><a href="#record/${r.record_id}">№ ${r.record_id}</a><small>ред. ${r.revision} · семья ${r.family_id}</small></td><td><a class="query-link" href="#record/${r.record_id}">${esc(r.input.query || "Запрос пока не заполнен")}</a><small>${esc(r.metadata.domain)}${r.metadata.variant_note ? " · " + esc(r.metadata.variant_note) : ""}</small></td><td>${r.target === null ? '<span class="muted">Не завершена</span>' : r.target.length ? `${r.target.length} находок<br>${[...new Set(r.target.flatMap(f=>f.types))].map(t=>`<span class="tag">${esc(state.labels.types[t])}</span>`).join("")}` : '<span class="muted">Без целевых проблем · []</span>'}</td><td>${statusBadge(r.metadata.status)}</td></tr>`).join("")}</tbody></table></div>`
+    + (rows.length ? `<div class="table-wrap"><table><thead><tr><th>Запись</th><th>Запрос</th><th>Разметка</th><th>Статус</th></tr></thead><tbody>${rows.map(r => `<tr><td><a href="#record/${r.record_id}">№ ${r.record_id}</a><small>ред. ${r.revision} · семья ${r.family_id}</small>${previousApprovalLink(r.record_id)}</td><td><a class="query-link" href="#record/${r.record_id}">${esc(r.input.query || "Запрос пока не заполнен")}</a><small>${esc(r.metadata.domain)}${r.metadata.variant_note ? " · " + esc(r.metadata.variant_note) : ""}</small></td><td>${r.target === null ? '<span class="muted">Не завершена</span>' : r.target.length ? `${r.target.length} находок<br>${[...new Set(r.target.map(f=>f.type))].map(t=>`<span class="tag">${esc(state.labels.types[t])}</span>`).join("")}` : '<span class="muted">Без целевых проблем · []</span>'}</td><td>${statusBadge(r.metadata.status)}</td></tr>`).join("")}</tbody></table></div>`
     : empty("Здесь пока нет записей", state.latest.length ? "Измените фильтры, чтобы увидеть другие записи." : "Сначала добавьте семейство и описание схемы, затем создайте запись или импортируйте подготовленную партию.", '<a class="button" href="#registries">Открыть реестры</a>'));
 }
 
-/** Создать только черновик формы в памяти; ID и содержимое проверит сервер при сохранении. */
+/** Вернуть описание БД из текущего реестра или undefined, если id не найден. */
+function schemaById(id) {
+  return state.corpus.schemas.find(schema=>schema.schema_id === id);
+}
+
+/** Вернуть ID схемы текущей или исторической редакции. */
+function recordSchemaId(input) {
+  return input.schema_id ?? input.context.schema_id;
+}
+
+/** Показать ссылку на редакцию, принятую до перехода на единый контекст. */
+function previousApprovalLink(recordId) {
+  const revision = state.approvals_before_context_migration[recordId];
+  return revision ? `<small><a href="#record/${recordId}/${revision}">Принято до переноса · ред. ${revision}</a></small>` : "";
+}
+
+/** Вернуть подпись схемы с форматом и ID заменившей схемы при наличии. */
+function schemaSummary(schema) {
+  if (!schema) return "Схема не найдена";
+  const format = "ddl" in schema ? "DDL" : "Архивное описание";
+  return schema.superseded_by ? `Заменена на ${schema.superseded_by} · ${format}` : format;
+}
+
+function schemaCaption(id) {
+  return `<p class="compact">Схема БД · ${esc(id)} · ${esc(schemaSummary(schemaById(id)))}</p>`;
+}
+
+/** Обновить видимый текст схемы, выбранной в форме записи. */
+function refreshSchemaPreview() {
+  const schema = schemaById(val("schema-id"));
+  $("schema-details").textContent = schemaSummary(schema);
+  $("schema-text").textContent = schema?.ddl ?? schema?.database ?? "";
+}
+
+/**
+ * Собрать исходный объект формы новой записи из текущих реестров.
+ *
+ * Возвращает черновик с предполагаемым record_id, первой редакцией и target=null.
+ * Номер и содержимое утверждаются сервером при сохранении.
+ */
 function newRecord() {
   return {record_id: Math.max(0,...state.latest.map(r=>r.record_id))+1,
     family_id:state.corpus.families[0]?.family_id || 1, revision:1,
-    input:{query:"",context:{schema_id:state.corpus.schemas[0]?.schema_id || "",business:"",additional:[]}},target:null,
+    input:{query:"",schema_id:state.corpus.schemas.find(s=>"ddl" in s && !s.superseded_by)?.schema_id || "",context:[]},target:null,
     metadata:{status:"draft",reviews:[],annotation_version:state.rules.at(-1) || "0.1",domain:"",source_uses:[],derived_from:null,variant_note:"",
       preparation:{method:"manual",author:identity?.reviewer || "",author_type:identity?.reviewer_type || "human",changes:[]},
       annotation_notes:{items:[],clear_rationale:null}}};
 }
 
-/** Открыть текущую запись, новую форму или предыдущую редакцию только для чтения. */
+/**
+ * Открыть форму записи по id и необязательной revision.
+ *
+ * id=new создаёт форму первой редакции. При числовом id и отсутствии revision
+ * открывается текущая редакция. Предыдущая редакция отображается с заблокированной
+ * формой. Сохранённое содержимое остаётся в baseline для сравнения при записи.
+ */
 function recordPage(id, revision) {
   setPageTitle(id === "new" ? "Новая запись" : `Запись №${Number(id)}`);
-  if (!state.initialized || !state.corpus.schemas.length || !state.corpus.families.length) {
-    app.innerHTML = heading("Новая запись", "Сначала подготовьте общие сведения.") + empty("Нужны схема и семейство", "Создайте пустой корпус, добавьте в реестры хотя бы одну схему БД и одно семейство.", '<a class="button primary" href="#registries">Перейти к реестрам</a>');
+  if (id === "new" && (!state.initialized || !state.corpus.schemas.some(s=>"ddl" in s && !s.superseded_by) || !state.corpus.families.length)) {
+    app.innerHTML = heading("Новая запись", "Сначала подготовьте общие сведения.") + empty("Нужны схема и семейство", "Создайте пустой корпус, добавьте в реестры хотя бы одну актуальную схему БД и одно семейство.", '<a class="button primary" href="#registries">Перейти к реестрам</a>');
     return;
   }
   const saved = id === "new" ? null : state.corpus.records.find(r=>r.record_id === Number(id) && r.revision === Number(revision || state.latest.find(x=>x.record_id === Number(id))?.revision));
@@ -166,21 +238,32 @@ function recordPage(id, revision) {
   activeFinding = null; selectedSpan = null; queryNeedsCheck = false; preparationTouched = false;
   const latest = state.latest.find(r=>r.record_id === editor.record_id);
   const historical = latest && editor.revision !== latest.revision;
+  const schemaId = recordSchemaId(editor.input);
+  const legacyInput = !Array.isArray(editor.input.context);
+  const readOnly = historical || legacyInput;
+  const schemas = state.corpus.schemas.filter(s=>("ddl" in s && !s.superseded_by) || s.schema_id === schemaId);
+  const schemaOptions = schemas.map(s=>[s.schema_id,s.schema_id]);
+  if (!schemaById(schemaId)) schemaOptions.unshift([schemaId,schemaId]);
   const next = filteredRecords().find(r=>r.record_id > editor.record_id);
   app.innerHTML = heading(id === "new" ? "Новая запись" : `Запись № ${editor.record_id}`,
     `Семейство ${editor.family_id} · ${saved ? `редакция ${editor.revision}` : "первая редакция"}`,
-    `<a class="button" href="#queue">К очереди</a><a class="button" href="#family/${editor.family_id}">Семейство</a>${saved && !historical ? '<button data-action="new-variant">Создать вариант</button>' : ""}${next ? `<a class="button" href="#record/${next.record_id}">Следующая →</a>` : ""}`)
+    `<a class="button" href="#queue">К очереди</a><a class="button" href="#family/${editor.family_id}">Семейство</a>${saved && !readOnly ? '<button data-action="new-variant">Создать вариант</button>' : ""}${next ? `<a class="button" href="#record/${next.record_id}">Следующая →</a>` : ""}`)
     + (historical ? `<div class="banner warning">Просмотр истории. Эта редакция доступна только для чтения. <a href="#record/${editor.record_id}">Открыть текущую</a></div>` : "")
-    + `<div class="status-line">${statusBadge(editor.metadata.status)}<span class="muted compact" id="save-indicator">${saved ? "Сохранённая редакция" : "Ещё не сохранена"}</span>${saved ? `<a href="#history/${editor.record_id}">История и сравнение</a>` : ""}</div>
-    <fieldset id="editor-fieldset" ${historical ? "disabled" : ""}>
+    + (legacyInput && !historical ? '<div class="banner warning">Запись прежнего формата доступна для чтения.</div>' : "")
+    + `<div class="status-line">${statusBadge(editor.metadata.status)}<span class="muted compact" id="save-indicator">${saved ? "Сохранённая редакция" : "Ещё не сохранена"}</span>${saved ? `<a href="#history/${editor.record_id}">История и сравнение</a>${previousApprovalLink(editor.record_id)}` : ""}</div>
+    <fieldset id="editor-fieldset" ${readOnly ? "disabled" : ""}>
     <div class="editor-grid"><div class="stack">
       <section class="panel"><h2>Запрос и контекст</h2>
         ${area("Точный русский запрос", "query", editor.input.query,"query",3)}
         <div id="query-check" hidden class="banner warning">Запрос изменён. Перепроверьте все границы и обоснования. <button data-action="query-checked">Разметка перепроверена</button></div>
-        <div class="two">${select("Семейство", "family-id",state.corpus.families.map(f=>[f.family_id,`${f.family_id} · ${f.description}`]),editor.family_id)}${select("Схема БД", "schema-id",state.corpus.schemas.map(s=>[s.schema_id,s.schema_id]),editor.input.context.schema_id)}</div>
-        <details open><summary>Полное описание БД, предоставляемое модели</summary><pre id="schema-text">${esc(state.corpus.schemas.find(s=>s.schema_id === editor.input.context.schema_id)?.database)}</pre></details>
-        ${area("Бизнес-контекст", "business",editor.input.context.business)}
-        ${area("Дополнительный контекст · JSON-массив строк", "additional",pretty(editor.input.context.additional),"code",3)}
+        <div class="two">${select("Семейство", "family-id",state.corpus.families.map(f=>[f.family_id,`${f.family_id} · ${f.description}`]),editor.family_id)}${select("Схема БД", "schema-id",schemaOptions,schemaId)}</div>
+        <p class="hint" id="schema-details"></p>
+        <details open><summary>${legacyInput ? "Описание БД этой редакции" : "DDL схемы БД"}</summary><pre id="schema-text"></pre></details>
+        ${legacyInput
+          ? area("Бизнес-контекст этой редакции", "historic-business", editor.input.context.business)
+            + area("Дополнения этой редакции", "historic-additional", pretty(editor.input.context.additional), "code", 3)
+          : area("Контекст · JSON-массив строк", "context", pretty(editor.input.context), "code", 4)
+            + '<p class="hint">Один элемент на сведение из справочника или уточнение пользователя. Если сведений нет, оставьте [].</p>'}
       </section>
       <section class="panel"><div class="page-heading"><div><h2>Локализация проблем</h2><p class="hint">Выделите фрагмент в тексте ниже, затем добавьте находку. Координаты вычисляются автоматически.</p></div></div>
         <div class="query-preview" id="query-preview"></div>
@@ -218,6 +301,7 @@ function recordPage(id, revision) {
     </div></aside></div></fieldset>`;
   $("editor-fieldset").style.border = "0"; $("editor-fieldset").style.padding = "0";
   if (saved) $("family-id").disabled = true;
+  refreshSchemaPreview();
   paintPreview(); renderFindings();
   const prefix = `records/${editor.record_id}/revisions/${editor.revision}`;
   $("record-diagnostics").innerHTML = diagnosticsHTML(state.diagnostics.filter(d=>d.path.startsWith(prefix)));
@@ -227,7 +311,12 @@ function reviewsHTML(reviews) {
   return reviews.length ? reviews.map(r=>`<div class="review-item">${statusBadge(r.decision)}<p><strong>${esc(r.reviewer)}</strong> · ${esc(r.reviewer_type)}</p><small>${esc(new Date(r.reviewed_at).toLocaleString("ru-RU"))}</small><p>${esc(r.comment || "Без замечаний")}</p></div>`).join("") : '<p class="hint">Ревью пока нет. Самопроверка не записывается как независимая проверка.</p>';
 }
 
-/** Подсветить выбранную находку без нормализации точного текста запроса. */
+/**
+ * Показать исходный query и подсветить активную находку.
+ *
+ * Координаты берутся из editor.target и используются в Unicode-срезах.
+ * При отсутствии подходящего диапазона показывает полный текст без подсветки.
+ */
 function paintPreview() {
   const text = val("query");
   const issue = editor.target?.[activeFinding];
@@ -237,7 +326,12 @@ function paintPreview() {
   } else container.textContent = text;
 }
 
-/** Считать незаписанные значения полей перед перерисовкой или сборкой команды. */
+/**
+ * Перенести текущие поля находок из DOM в рабочую копию editor.
+ *
+ * Хранит координаты, один класс и обоснование на каждую находку. Для режима []
+ * считывает общее обоснование. Вызывается перед перерисовкой и сохранением.
+ */
 function syncFindings() {
   if (!editor || !$("findings")) return;
   if (editor.target?.length) {
@@ -245,7 +339,7 @@ function syncFindings() {
       if (!$(`f-start-${index}`)) return;
       issue.start = Number(val(`f-start-${index}`)); issue.end = Number(val(`f-end-${index}`));
       issue.location_kind = val(`f-kind-${index}`);
-      issue.types = [...$(`f-types-${index}`).selectedOptions].map(o=>o.value);
+      issue.type = val(`f-type-${index}`);
       issue.missing_information = issue.location_kind === "anchor" ? val(`f-missing-${index}`) : null;
       const note = editor.metadata.annotation_notes.items.find(n=>n.target_index === index);
       note.rationale = val(`f-rationale-${index}`);
@@ -256,7 +350,13 @@ function syncFindings() {
   }
 }
 
-/** Различать незавершённый target, пустой ответ и находки с отдельными обоснованиями. */
+/**
+ * Построить поля разметки по состоянию editor.target.
+ *
+ * Для null показывает незавершённую разметку, для [] предлагает общее
+ * обоснование, для непустого массива создаёт форму на каждую находку.
+ * Обоснования связываются с находками по target_index.
+ */
 function renderFindings() {
   if (editor.target === null) {
     $("findings").innerHTML = '<p class="hint">Разметка не завершена. Такой ответ нельзя принять или объявить готовым к ревью.</p>'; return;
@@ -269,18 +369,25 @@ function renderFindings() {
     if (!note) { note = {target_index:index,rationale:"",alternatives:[]}; editor.metadata.annotation_notes.items.push(note); }
     return `<article class="finding ${activeFinding === index ? "selected" : ""}"><div class="finding-title"><strong>${index+1}. «${esc(slicePoints(val("query"),issue.start,issue.end))}»</strong><div class="actions"><button data-action="highlight" data-index="${index}">Показать</button><button data-action="remove-finding" data-index="${index}" class="danger">Убрать</button></div></div>
       <div class="three">${field("start",`f-start-${index}`,issue.start,"number")}${field("end · не включён",`f-end-${index}`,issue.end,"number")}${select("Локализация",`f-kind-${index}`,[["problem_span","Проблемный фрагмент"],["anchor","Якорь недостающего знания"]],issue.location_kind)}</div>
-      <label>Классы · Ctrl / Cmd для нескольких<select multiple id="f-types-${index}">${Object.entries(state.labels.types).map(([key,label])=>`<option value="${key}" ${issue.types.includes(key)?"selected":""}>${esc(label)}</option>`).join("")}</select></label>
+      ${select("Класс",`f-type-${index}`,[["","Выберите класс"],...Object.entries(state.labels.types)],issue.type)}
       <div id="missing-wrap-${index}" ${issue.location_kind === "anchor" ? "" : "hidden"}>${area("Какого необходимого сведения нет",`f-missing-${index}`,issue.missing_information || "")}</div>
       ${area("Обоснование по видимому входу",`f-rationale-${index}`,note.rationale)}
       ${area("Альтернативные трактовки · одна на строку",`f-alternatives-${index}`,note.alternatives.join("\n"))}</article>`;
   }).join("");
 }
 
-/** Собрать полную предполагаемую редакцию; окончательное разрешение записи остаётся на сервере. */
+/**
+ * Вернуть копию полной редакции, собранную из открытой формы.
+ *
+ * status задаёт запрошенную готовность. Функция считывает поля формы,
+ * сортирует находки вместе с обоснованиями и пересчитывает target_index.
+ * Номер редакции увеличивается на один от baseline или начинается с 1. JSON-поля формы
+ * должны содержать корректный JSON.
+ */
 function gatherRecord(status) {
   syncFindings();
   const r = clone(editor);
-  r.input = {query:val("query"),context:{schema_id:val("schema-id"),business:val("business"),additional:JSON.parse(val("additional"))}};
+  r.input = {query:val("query"),schema_id:val("schema-id"),context:JSON.parse(val("context"))};
   r.family_id = Number(val("family-id"));
   r.metadata.domain = val("domain"); r.metadata.variant_note = val("variant-note");
   r.metadata.annotation_version = val("annotation-version");
@@ -302,7 +409,12 @@ function gatherRecord(status) {
   return r;
 }
 
-/** Сравнить содержимое без номера редакции и решений, которые не требуют новой revision. */
+/**
+ * Вернуть строку для сравнения содержимого двух редакций.
+ *
+ * У копии record исключаются revision, статус и ревью. При includePreparation=false
+ * также исключаются сведения о подготовке.
+ */
 function contentKey(record, includePreparation = true) {
   const copy = clone(record);
   delete copy.revision; delete copy.metadata.reviews; delete copy.metadata.status;
@@ -310,10 +422,18 @@ function contentKey(record, includePreparation = true) {
   return pretty(copy);
 }
 
-/** Выбрать команду: новая редакция, отдельное ревью либо смена готовности. */
+/**
+ * Сохранить форму со статусом status и необязательным решением decision.
+ *
+ * При изменении содержимого отправляет полную новую редакцию. Если содержимое
+ * совпало с baseline, отправляет только ревью или смену готовности. Решение
+ * ревью включает данные выбранного проверяющего. После успеха обновляет state
+ * и открывает сохранённую запись.
+ */
 async function saveRecord(status, decision = null) {
   if (queryNeedsCheck) throw new Error("Сначала перепроверьте разметку после изменения запроса.");
   const record = gatherRecord(status);
+  if (record.target?.some(finding => !finding.type)) throw new Error("Выберите класс для каждой находки.");
   let review = null;
   if (decision) review = {...currentIdentity(),reviewed_at:new Date().toISOString(),decision,comment:val("review-comment")};
   if (baseline && contentKey(record) === contentKey(baseline)) {
@@ -328,7 +448,7 @@ async function saveRecord(status, decision = null) {
   else render();
 }
 
-/** Сопоставить текущие варианты одной ситуации вместе с контекстом и происхождением. */
+/** Показать список семейств или сопоставление вариантов выбранного семейства id. */
 function familiesPage(id) {
   setPageTitle(id ? `Семейство №${Number(id)}` : "Семейства");
   if (id) {
@@ -336,7 +456,7 @@ function familiesPage(id) {
     if (!family) { app.innerHTML = empty("Семейство не найдено", "Обновите список."); return; }
     const records = state.latest.filter(r=>r.family_id === family.family_id);
     app.innerHTML = heading(`Семейство № ${family.family_id}`,family.description,'<a class="button" href="#families">Все семейства</a>')
-      + `<div class="history-grid">${records.map(r=>`<section class="panel"><div class="page-heading"><h2><a href="#record/${r.record_id}">Запись № ${r.record_id}</a></h2>${statusBadge(r.metadata.status)}</div><div class="query-preview">${esc(r.input.query)}</div><p>${esc(r.metadata.variant_note)}</p><h3>Контекст</h3><p class="compact">Схема: ${esc(r.input.context.schema_id)}</p><pre>${esc(r.input.context.business)}</pre><pre>${esc(r.input.context.additional.join("\n"))}</pre><details><summary>Полная схема</summary><pre>${esc(state.corpus.schemas.find(s=>s.schema_id === r.input.context.schema_id)?.database)}</pre></details><h3>Разметка</h3><pre>${esc(pretty(r.target === null ? null : r.target.map(f=>({...f,text:slicePoints(r.input.query,f.start,f.end)}))))}</pre><h3>Обоснования</h3><pre>${esc(pretty(r.metadata.annotation_notes))}</pre></section>`).join("")}</div>
+      + `<div class="history-grid">${records.map(r=>`<section class="panel"><div class="page-heading"><h2><a href="#record/${r.record_id}">Запись № ${r.record_id}</a></h2>${statusBadge(r.metadata.status)}</div><div class="query-preview">${esc(r.input.query)}</div><p>${esc(r.metadata.variant_note)}</p><h3>Контекст</h3>${schemaCaption(recordSchemaId(r.input))}<pre>${esc(pretty(r.input.context))}</pre><details><summary>DDL</summary><pre>${esc(schemaById(recordSchemaId(r.input))?.ddl)}</pre></details><h3>Разметка</h3><pre>${esc(pretty(r.target === null ? null : r.target.map(f=>({...f,text:slicePoints(r.input.query,f.start,f.end)}))))}</pre><h3>Обоснования</h3><pre>${esc(pretty(r.metadata.annotation_notes))}</pre></section>`).join("")}</div>
       <section class="panel"><h2>Исходники и известные родственники</h2>${family.references.map(ref=>{
         const source=state.corpus.sources.sources.find(s=>s.source_id===ref.source_id);
         return `<details><summary>ref ${ref.ref_id} · ${esc(source?.name || ref.source_id)} · ${esc(ref.relation_status)}</summary><p>${esc(ref.note)}</p><p class="compact">${(source?.urls || []).map(externalLink).join("<br>")}</p><pre>${esc(pretty(ref))}</pre><button data-action="source-row" data-family="${family.family_id}" data-ref="${ref.ref_id}">Показать исходную запись</button><pre id="source-row-${ref.ref_id}"></pre></details>`;
@@ -347,38 +467,66 @@ function familiesPage(id) {
     + `<section class="panel">${state.corpus.families.map(f=>`<div class="list-row"><div><a href="#family/${f.family_id}"><strong>№ ${f.family_id} · ${esc(f.description)}</strong></a><small class="muted"> · ${state.latest.filter(r=>r.family_id===f.family_id).length} записей · ${f.references.length} ссылок</small></div><a class="button" href="#family/${f.family_id}">Сравнить варианты</a></div>`).join("") || '<p class="muted">Семейств пока нет.</p>'}</section>`;
 }
 
-/** Показать полные сохранённые редакции и их собственные ревью, начиная с последней. */
+/** Показать сохранённые редакции записи id и их ревью от новой к старой. */
 function historyPage(id) {
   setPageTitle(`История записи №${Number(id)}`);
   const history = state.corpus.records.filter(r=>r.record_id === Number(id)).sort((a,b)=>b.revision-a.revision);
   app.innerHTML = heading(`История записи № ${id}`,"Полное содержимое и собственное ревью каждой сохранённой редакции.",`<a class="button" href="#record/${Number(id)}">Текущая редакция</a>`)
-    + `<div class="history-grid">${history.map((r,index)=>`<section class="panel"><div class="page-heading"><h2><a href="#record/${r.record_id}/${r.revision}">Редакция ${r.revision}</a></h2>${statusBadge(r.metadata.status)}</div><div class="query-preview">${esc(r.input.query)}</div><p class="hint">${esc(r.metadata.preparation.author)} · ${esc(r.metadata.preparation.author_type)} · ${esc(r.metadata.preparation.method)}</p><ul class="checks-list">${r.metadata.preparation.changes.map(c=>`<li>${esc(c)}</li>`).join("")}</ul>${index<history.length-1 ? `<h3>Изменённые части</h3><p>${["input","target","metadata"].filter(key=>pretty(r[key])!==pretty(history[index+1][key])).map(key=>`<span class="tag">${key}</span>`).join("") || "Нет изменений"}</p>` : ""}<details><summary>Полное сохранённое содержимое</summary><pre>${esc(pretty(r))}</pre></details><h3>Проверки</h3>${reviewsHTML(r.metadata.reviews)}</section>`).join("")}</div>`;
+    + `<div class="history-grid">${history.map((r,index)=>`<section class="panel"><div class="page-heading"><h2><a href="#record/${r.record_id}/${r.revision}">Редакция ${r.revision}</a></h2>${statusBadge(r.metadata.status)}</div><div class="query-preview">${esc(r.input.query)}</div>${schemaCaption(recordSchemaId(r.input))}<p class="hint">${esc(r.metadata.preparation.author)} · ${esc(r.metadata.preparation.author_type)} · ${esc(r.metadata.preparation.method)}</p><ul class="checks-list">${r.metadata.preparation.changes.map(c=>`<li>${esc(c)}</li>`).join("")}</ul>${index<history.length-1 ? `<h3>Изменённые части</h3><p>${["input","target","metadata"].filter(key=>pretty(r[key])!==pretty(history[index+1][key])).map(key=>`<span class="tag">${key}</span>`).join("") || "Нет изменений"}</p>` : ""}<details><summary>Полное сохранённое содержимое</summary><pre>${esc(pretty(r))}</pre></details><h3>Проверки</h3>${reviewsHTML(r.metadata.reviews)}</section>`).join("")}</div>`;
 }
 
 // Шаблоны заполняют только форму; реестр изменится после явного сохранения через API.
 const registryTemplates = {
-  schemas:()=>({schema_id:"",database:"",origins:[]}),
+  schemas:()=>({schema_id:"",ddl:"",origins:[],superseded_by:null}),
   families:()=>({family_id:Math.max(0,...state.corpus.families.map(f=>f.family_id))+1,description:"",references:[]}),
   sources:()=>({source_id:"",name:"",urls:[],local_root:"data/raw/",version:{commit:null,files:[]},licenses:[{scope:"data",name:"Не установлена",url:null,note:"Условия требуют проверки."}]})
 };
 
+/**
+ * Открыть список и редактор реестра kind.
+ *
+ * Для неизвестного kind открывается реестр схем. Заполнение формы выполняет
+ * showRegistry, запись отправляется отдельной командой.
+ */
 function registriesPage(kind) {
   setPageTitle("Реестры");
   registryKind = ["schemas","families","sources"].includes(kind) ? kind : "schemas";
   const rows = registryKind === "sources" ? state.corpus.sources.sources : state.corpus[registryKind];
+  const registryHint = {
+    schemas:"Для изменения DDL или происхождения создайте новую схему. Прежние схемы доступны в истории.",
+    families:"Можно уточнить описание и подтверждение связи, добавить ссылки. Адреса старых исходников сохраняются.",
+    sources:"Версии источников неизменяемы. Для новой версии создайте новый ID."
+  }[registryKind];
   app.innerHTML = heading("Реестры корпуса", "Общие схемы, семейства и закреплённые версии источников.")
     + (!state.initialized ? '<div class="banner warning">Сначала <button data-action="initialize">создайте пустой корпус</button>. После этого можно добавлять реестры.</div>' : "")
     + `<div class="actions revision-nav">${[["schemas","Схемы БД"],["families","Семейства"],["sources","Источники"]].map(([key,label])=>`<a class="button ${registryKind===key ? "primary" : ""}" href="#registries/${key}">${label}</a>`).join("")}</div>
-    <div class="registry-grid"><section class="panel registry-list"><h2>Сохранённые элементы · ${rows.length}</h2>${rows.map((r,index)=>`<button data-action="registry-open" data-index="${index}"><strong>${esc(r.schema_id || r.source_id || `№ ${r.family_id}`)}</strong><small>${esc(r.name || r.description || r.database.slice(0,90))}</small></button>`).join("")}<button class="subtle" data-action="registry-new">+ Новый элемент</button></section>
-    <section class="panel"><h2 id="registry-title">Новый элемент</h2><p class="hint">Схемы и версии источников неизменяемы. Для изменённого описания создайте новый ID. В семействе можно уточнить описание, основание связи и подтверждение родственника, добавить ссылки. Адреса старых исходников сохраняются.</p><div id="registry-form"></div><button class="primary" data-action="registry-save" ${!state.initialized ? "disabled" : ""}>Сохранить элемент</button><div id="registry-diagnostics"></div></section></div>`;
+    <div class="registry-grid"><section class="panel registry-list"><h2>Сохранённые элементы · ${rows.length}</h2>${rows.map((r,index)=>`<button data-action="registry-open" data-index="${index}"><strong>${esc(r.schema_id || r.source_id || `№ ${r.family_id}`)}</strong><small>${esc(r.schema_id ? schemaSummary(r) : r.name || r.description)}</small></button>`).join("")}<button class="subtle" data-action="registry-new">+ Новый элемент</button></section>
+    <section class="panel"><h2 id="registry-title">Новый элемент</h2><p class="hint">${esc(registryHint)}</p><div id="registry-form"></div><button class="primary" data-action="registry-save" ${!state.initialized ? "disabled" : ""}>Сохранить элемент</button><div id="registry-diagnostics"></div></section></div>`;
   showRegistry(registryTemplates[registryKind]());
 }
 
+/** Заполнить поля элемента value в форме текущего реестра registryKind. */
 function showRegistry(value) {
   $("registry-title").textContent = value.schema_id || value.source_id || (value.description ? `Семейство ${value.family_id}` : "Новый элемент");
+  $("registry-diagnostics").textContent = "";
+  const archived = registryKind === "schemas" && !("ddl" in value);
+  document.querySelector('[data-action="registry-save"]').disabled = archived || !state.initialized;
   if (registryKind === "schemas") {
-    $("registry-form").innerHTML = field("schema_id", "reg-id",value.schema_id) + area("Полное описание БД для модели", "reg-database",value.database,"",10)
+    const successors = state.corpus.schemas.filter(s=>s.schema_id !== value.schema_id && (("ddl" in s && !s.superseded_by) || s.schema_id === value.superseded_by));
+    const replacementOptions = [["","Схема актуальна"],...successors.map(s=>[s.schema_id,s.schema_id])];
+    if (value.superseded_by && !schemaById(value.superseded_by)) replacementOptions.push([value.superseded_by,value.superseded_by]);
+    if (archived) {
+      $("registry-form").innerHTML = schemaCaption(value.schema_id)
+        + `<details open><summary>Описание БД исторической схемы</summary><pre>${esc(value.database)}</pre></details>`
+        + `<details><summary>Происхождение</summary><pre>${esc(pretty(value.origins))}</pre></details>`;
+      return;
+    }
+    $("registry-form").innerHTML = field("schema_id", "reg-id",value.schema_id)
+      + select("Заменена на", "reg-successor", replacementOptions, value.superseded_by || "")
+      + '<p class="hint">Отмечайте замену после перевода текущих редакций на новую схему. История сохраняет прежний DDL.</p>'
+      + area("DDL схемы БД", "reg-ddl", "", "code", 10)
       + area("Происхождение · JSON-массив source_id / db_id", "reg-origins",pretty(value.origins),"code");
+    $("reg-ddl").value = value.ddl;
   } else if (registryKind === "families") {
     $("registry-form").innerHTML = field("family_id", "reg-id",value.family_id,"number") + area("Описание ситуации", "reg-description",value.description)
       + area("Исходники и родственники · JSON-массив", "reg-references",pretty(value.references),"code",10)
@@ -389,6 +537,11 @@ function showRegistry(value) {
   }
 }
 
+/**
+ * Открыть проверки корпуса, выгрузку и форму импорта новой партии.
+ *
+ * Применение импорта доступно после новой проверки текущего содержимого формы.
+ */
 function checksPage() {
   setPageTitle("Проверки и экспорт");
   app.innerHTML = heading("Проверки и экспорт", "Техническая целостность, состояние корпуса и подготовка модельных примеров.",'<button data-action="validate">Проверить корпус</button><button data-action="validate-deep">Проверить исходники и суммы</button>')
@@ -403,6 +556,11 @@ function checksPage() {
   importPreview = null;
 }
 
+/**
+ * Открыть просмотр выпусков и форму публикации правил разметки.
+ *
+ * При наличии выпусков загружает текст последнего из списка state.rules.
+ */
 async function rulesPage() {
   setPageTitle("Правила разметки");
   app.innerHTML = heading("Правила разметки", "Каждая опубликованная версия сохраняется неизменной.")
@@ -411,9 +569,15 @@ async function rulesPage() {
   if (state.rules.length) await showRules(); else $("rules-content").textContent = "В docs/annotation_rules/ пока нет выпусков. Добавьте первый через форму публикации.";
 }
 
+/** Запросить текст выбранной версии правил и показать его как обычный текст. */
 async function showRules() { $("rules-content").textContent = (await api(`rules/${encodeURIComponent(val("rules-version"))}`)).content; }
 
-/** Переключить экран по hash-маршруту; хранение и операции корпуса не зависят от навигации. */
+/**
+ * Открыть экран из location.hash и сбросить рабочее состояние предыдущей формы.
+ *
+ * Маршрут может содержать ID объекта и номер редакции. Подтверждение ухода
+ * с несохранёнными правками выполняется обработчиком hashchange.
+ */
 async function render() {
   const [page,id,revision] = (location.hash.slice(1) || "queue").split("/");
   editor = null; baseline = null; dirty = false;
@@ -428,7 +592,13 @@ async function render() {
   else queue();
 }
 
-/** Обработать действие экрана; expected передаёт серверу отпечаток полученного состояния. */
+/**
+ * Выполнить действие name из элемента target с атрибутами data-action.
+ *
+ * Локальные действия обновляют форму или экран. Запись вызывает API
+ * с отпечатком текущего состояния, а применение импорта использует отпечаток
+ * его предварительной проверки. Ошибки передаются обработчику клика.
+ */
 async function action(name, target) {
   if (name === "initialize") { state = await api("initialize",{expected:state.token}); dirty=false; await render(); notify("Пустой корпус создан"); }
   else if (name === "refresh") { if (dirty && !confirm("Отбросить несохранённые изменения и перечитать корпус?")) return; await load(); await render(); }
@@ -444,13 +614,13 @@ async function action(name, target) {
     editor.metadata.reviews=[]; editor.metadata.status="draft";
     editor.metadata.derived_from={record_id:source.record_id,revision:source.revision};
     editor.metadata.variant_note=""; editor.metadata.preparation={method:"manual_adaptation",author:identity?.reviewer || "",author_type:identity?.reviewer_type || "human",changes:[]};
-    $("query").value=editor.input.query; $("family-id").value=editor.family_id; $("schema-id").value=editor.input.context.schema_id;
-    $("business").value=editor.input.context.business; $("additional").value=pretty(editor.input.context.additional);
+    $("query").value=editor.input.query; $("family-id").value=editor.family_id; $("schema-id").value=editor.input.schema_id;
+    $("context").value=pretty(editor.input.context);
     $("domain").value=editor.metadata.domain; $("annotation-version").value=editor.metadata.annotation_version;
     $("derived-from").value=pretty(editor.metadata.derived_from); $("source-uses").value=pretty(editor.metadata.source_uses);
     $("author").value=editor.metadata.preparation.author; $("method").value=editor.metadata.preparation.method;
     $("target-mode").value=editor.target===null ? "unfinished" : editor.target.length ? "issues" : "clear";
-    $("schema-text").textContent=state.corpus.schemas.find(s=>s.schema_id===editor.input.context.schema_id)?.database;
+    refreshSchemaPreview();
     history.replaceState(null,"","#record/new"); previousHash=location.hash;
     renderFindings(); paintPreview(); markDirty(); notify("Новый вариант: измените формулировку или контекст и проверьте разметку.");
   }
@@ -458,7 +628,7 @@ async function action(name, target) {
     if (!selectedSpan) return;
     syncFindings(); editor.target ??= [];
     editor.metadata.annotation_notes.clear_rationale = null;
-    editor.target.push({start:selectedSpan.start,end:selectedSpan.end,location_kind:"problem_span",types:[],missing_information:null});
+    editor.target.push({start:selectedSpan.start,end:selectedSpan.end,location_kind:"problem_span",type:"",missing_information:null});
     editor.metadata.annotation_notes.items.push({target_index:editor.target.length-1,rationale:"",alternatives:[]});
     $("target-mode").value = "issues"; activeFinding=editor.target.length-1; renderFindings(); paintPreview(); markDirty();
   } else if (name === "remove-finding") {
@@ -477,7 +647,17 @@ async function action(name, target) {
     const rows=registryKind === "sources" ? state.corpus.sources.sources : state.corpus[registryKind]; showRegistry(rows[Number(target.dataset.index)]); dirty=false;
   } else if (name === "registry-save") {
     let value;
-    if (registryKind === "schemas") value={schema_id:val("reg-id"),database:val("reg-database"),origins:JSON.parse(val("reg-origins"))};
+    if (registryKind === "schemas") {
+      const schemaId = val("reg-id");
+      const ddl = val("reg-ddl");
+      const saved = schemaById(schemaId);
+      value = {
+        schema_id:schemaId,
+        ddl:saved?.ddl?.replace(/\r\n?/g,"\n") === ddl ? saved.ddl : ddl,
+        origins:JSON.parse(val("reg-origins")),
+        superseded_by:val("reg-successor") || null
+      };
+    }
     else if (registryKind === "families") value={family_id:Number(val("reg-id")),description:val("reg-description"),references:JSON.parse(val("reg-references"))};
     else value=JSON.parse(val("reg-source"));
     state=await api("registries",{expected:state.token,kind:registryKind,value}); dirty=false; registriesPage(registryKind); notify("Элемент сохранён");
@@ -531,7 +711,7 @@ app.addEventListener("change", async event=>{
   if (["author","author-type","method","changes"].includes(id)) preparationTouched=true;
   try {
     if (id.startsWith("filter-")) { filters[id.slice(7)]=event.target.value; renderQueueRows(); return; }
-    if (id === "schema-id") $("schema-text").textContent=state.corpus.schemas.find(s=>s.schema_id===val(id))?.database || "";
+    if (id === "schema-id") refreshSchemaPreview();
     if (id === "target-mode") {
       const mode=val(id); syncFindings();
       if (editor.target?.length && mode !== "issues" && !confirm("Убрать все находки и их обоснования из текущего черновика?")) { $(id).value="issues"; return; }

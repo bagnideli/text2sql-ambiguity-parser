@@ -1,7 +1,8 @@
-"""HTTP-контракты и ответы приложения; изменения делегируются общей логике корпуса.
+"""HTTP API приложения подготовки корпуса под префиксом /api.
 
-Маршруты разбирают запросы и формируют представление. Проверки допустимости
-редакций, импорта и ревью выполняет CorpusService, общий с программными скриптами.
+Маршруты принимают строго типизированные запросы и возвращают состояние,
+диагностику или файлы выгрузки. Предметные проверки изменений выполняет
+CorpusService.
 """
 
 import json
@@ -31,20 +32,32 @@ router = APIRouter(prefix="/api")
 
 
 class Expected(Model):
-    """Отпечаток состояния, на котором основано действие; это не токен авторизации."""
+    """Общее поле изменяющей команды.
+
+    expected передаёт отпечаток token из последнего снимка состояния.
+    Токен страницы для допуска операции записи передаётся отдельно
+    в заголовке X-Corpus-Token.
+    """
 
     expected: str
 
 
 class SaveRecord(Expected):
-    """Новая полная редакция и, при необходимости, решение ревью в том же сохранении."""
+    """Команда создания или сохранения полной редакции Record.
+
+    record содержит новое содержимое, координатную разметку и метаданные.
+    Необязательный review сохраняется одной операцией вместе с новой редакцией.
+    """
 
     record: Record
     review: Review | None = None
 
 
 class ReviewRecord(Expected):
-    """Проверка конкретной текущей редакции без изменения её содержимого."""
+    """Команда добавить review к текущей редакции по record_id и revision.
+
+    Решение дополняет историю проверки и меняет статус этой редакции.
+    """
 
     record_id: int
     revision: int
@@ -52,7 +65,11 @@ class ReviewRecord(Expected):
 
 
 class ChangeStatus(Expected):
-    """Смена готовности; статусы решений устанавливаются только через ревью."""
+    """Команда изменить готовность текущей редакции.
+
+    record_id и revision указывают на редактируемую запись. status принимает
+    draft или ready_for_review. Решение проверяющего передаётся через ReviewRecord.
+    """
 
     record_id: int
     revision: int
@@ -60,27 +77,46 @@ class ChangeStatus(Expected):
 
 
 class SaveRegistry(Expected):
+    """Команда сохранить один элемент реестра.
+
+    kind выбирает families, schemas или sources. value содержит поля Family,
+    Schema или Source соответственно.
+    """
+
     kind: Literal["families", "schemas", "sources"]
     value: dict
 
 
 class ImportBatch(Expected):
-    """Партия новых сущностей; по умолчанию запрашивается проверка без записи."""
+    """Команда проверки или применения подготовленной партии.
+
+    batch имеет структуру Corpus с добавляемыми редакциями и элементами
+    реестров. По умолчанию preview=True запрашивает диагностику и счётчики
+    без записи.
+    """
 
     batch: Corpus
     preview: bool = True
 
 
 class PublishRules(Expected):
+    """Команда публикации отдельного выпуска правил.
+
+    version задаёт номер выпуска, content содержит непустой текст Markdown.
+    """
+
     version: str
     content: str = Field(min_length=1)
 
 
 def snapshot(request: Request) -> dict:
-    """Собрать состояние для интерфейса, включая историю, текущие записи и диагностику.
+    """Вернуть JSON-совместимое состояние редактора для текущего request.
 
-    revisions считает все редакции. Статусы, классы, clear и unfinished относятся
-    только к последним редакциям; [] и null учитываются раздельно.
+    Берёт корпус и отпечаток из сервиса приложения, добавляет latest,
+    диагностику, справочники подписей, версии правил и статистику. Число
+    revisions учитывает историю, а классы и статусы — только последние
+    редакции. Корректное отсутствие находок [] и незавершённое null
+    считаются отдельно.
     """
     store = request.app.state.service.store
     corpus, token = store.read()
@@ -91,7 +127,11 @@ def snapshot(request: Request) -> dict:
         "corpus": corpus.model_dump(),
         "latest": [r.model_dump() for r in latest],
         "diagnostics": [d.model_dump() for d in diagnostics],
-        "labels": {"statuses": STATUS_LABELS, "types": ISSUE_LABELS},
+        "approvals_before_context_migration": corpus.approvals_before_context_migration(),
+        "labels": {
+            "statuses": STATUS_LABELS,
+            "types": ISSUE_LABELS,
+        },
         "rules": sorted(path.stem for path in store.paths.rules.glob("*.md")),
         "stats": {
             "records": len(latest),
@@ -99,7 +139,7 @@ def snapshot(request: Request) -> dict:
             "families": len(corpus.families),
             "schemas": len(corpus.schemas),
             "statuses": dict(Counter(r.metadata.status for r in latest)),
-            "classes": dict(Counter(t for r in latest for f in r.target or [] for t in f.types)),
+            "classes": dict(Counter(f.type for r in latest for f in r.target or [])),
             "clear": sum(r.target == [] for r in latest),
             "unfinished": sum(r.target is None for r in latest),
         },
@@ -109,42 +149,54 @@ def snapshot(request: Request) -> dict:
 
 @router.get("/state")
 def state(request: Request) -> dict:
+    """Вернуть текущее состояние редактора с отпечатком для последующих команд."""
     return snapshot(request)
 
 
 @router.post("/initialize")
 def initialize(body: Expected, request: Request) -> dict:
+    """Инициализировать хранилище по отпечатку из body и вернуть снимок."""
     request.app.state.service.initialize(body.expected)
     return snapshot(request)
 
 
 @router.post("/records")
 def save_record(body: SaveRecord, request: Request) -> dict:
+    """Сохранить полную редакцию из body и вернуть обновлённое состояние.
+
+    body может включать решение ревью для сохраняемой редакции.
+    """
     request.app.state.service.save_record(body.record, body.expected, body.review)
     return snapshot(request)
 
 
 @router.post("/review")
 def review_record(body: ReviewRecord, request: Request) -> dict:
+    """Добавить решение к указанной в body редакции и вернуть актуальный снимок."""
     request.app.state.service.review(body.record_id, body.revision, body.review, body.expected)
     return snapshot(request)
 
 
 @router.post("/status")
 def change_status(body: ChangeStatus, request: Request) -> dict:
+    """Записать готовность редакции из body и вернуть актуальный снимок."""
     request.app.state.service.set_status(body.record_id, body.revision, body.status, body.expected)
     return snapshot(request)
 
 
 @router.post("/registries")
 def save_registry(body: SaveRegistry, request: Request) -> dict:
+    """Сохранить элемент реестра из body и вернуть актуальный снимок."""
     request.app.state.service.save_registry(body.kind, body.value, body.expected)
     return snapshot(request)
 
 
 @router.get("/rules/{version}")
 def read_rules(version: str, request: Request) -> dict:
-    """Прочитать выпуск из общей папки правил проекта без создания копии в data."""
+    """Вернуть номер version и текст Markdown из каталога правил проекта.
+
+    Несуществующий выпуск даёт HTTP 404.
+    """
     path = request.app.state.service.store.paths.rules / rule_filename(version)
     if not path.is_file():
         raise HTTPException(404, "Версия правил не найдена.")
@@ -153,13 +205,18 @@ def read_rules(version: str, request: Request) -> dict:
 
 @router.post("/rules")
 def publish_rules(body: PublishRules, request: Request) -> dict:
+    """Опубликовать выпуск из body и вернуть состояние с обновлённым списком правил."""
     request.app.state.service.publish_rules(body.version, body.content, body.expected)
     return snapshot(request)
 
 
 @router.post("/import")
 def import_batch(body: ImportBatch, request: Request) -> dict:
-    """Вернуть план добавлений и диагностику либо применить проверенную партию."""
+    """Проверить или применить партию из body.
+
+    При preview=True возвращает diagnostics и counts новых сущностей.
+    После успешного применения возвращает актуальный снимок состояния.
+    """
     diagnostics = request.app.state.service.import_batch(
         body.batch, body.expected, preview=body.preview
     )
@@ -178,7 +235,11 @@ def import_batch(body: ImportBatch, request: Request) -> dict:
 
 @router.get("/validation")
 def validation(request: Request, deep: bool = False) -> dict:
-    """Проверить согласованное состояние; deep включает чтение исходников и их хешей."""
+    """Вернуть диагностику согласованного снимка корпуса.
+
+    Параметр deep включает чтение записей источников и сверку их хешей.
+    В словаре diagnostics содержит результаты проверки, deep — выбранный режим.
+    """
     store = request.app.state.service.store
     with store.locked():
         diagnostics = validate(store.load(), store.paths, deep=deep)
@@ -187,7 +248,11 @@ def validation(request: Request, deep: bool = False) -> dict:
 
 @router.get("/records/{record_id}/input")
 def record_input(record_id: int, request: Request) -> dict:
-    """Показать фактический вход текущей записи с полным описанием БД."""
+    """Вернуть точный модельный вход последней редакции record_id.
+
+    DDL подставляется по schema_id из реестра. Неизвестный record_id даёт
+    HTTP 404.
+    """
     corpus, _ = request.app.state.service.store.read()
     record = next((r for r in corpus.latest() if r.record_id == record_id), None)
     if record is None:
@@ -197,7 +262,12 @@ def record_input(record_id: int, request: Request) -> dict:
 
 @router.get("/families/{family_id}/references/{ref_id}")
 def source_reference(family_id: int, ref_id: int, request: Request) -> dict:
-    """Разрешить локальную ссылку семейства и прочитать исходную запись без её изменения."""
+    """Прочитать исходный пример по family_id и ref_id.
+
+    Ссылка берётся из корпуса. Возвращает сведения об источнике и ссылке,
+    а также row с содержимым исходного файла по локатору. Отсутствие ссылки
+    или версии источника даёт HTTP 404.
+    """
     store = request.app.state.service.store
     corpus, _ = store.read()
     family = next((f for f in corpus.families if f.family_id == family_id), None)
@@ -220,7 +290,12 @@ def source_reference(family_id: int, ref_id: int, request: Request) -> dict:
 
 @router.get("/export")
 def export(request: Request, human_only: bool = False) -> Response:
-    """Проверить корпус и скачать модельный JSONL без служебных полей и разбиения на split."""
+    """Вернуть загружаемый модельный JSONL после проверки корпуса.
+
+    Каждая строка содержит input и target последней принятой редакции.
+    Параметр human_only требует последнего ревью от человека. Ответ предназначен
+    для сохранения в model-examples.jsonl.
+    """
     store = request.app.state.service.store
     with store.locked():
         corpus = store.load()
@@ -236,9 +311,10 @@ def export(request: Request, human_only: bool = False) -> Response:
 
 @router.get("/backup")
 def download_backup(request: Request) -> Response:
-    """Скачать все редакции, реестры и тексты правил в одном JSON-файле.
+    """Вернуть JSON-копию рабочего корпуса для ручного хранения.
 
-    Исходные датасеты, код приложения и окружение в эту копию не включаются.
+    В corpus-backup.json входят все редакции, реестры, тексты правил и время
+    создания файла. Входные материалы источников остаются в своих каталогах.
     """
     store = request.app.state.service.store
     corpus, _ = store.read()

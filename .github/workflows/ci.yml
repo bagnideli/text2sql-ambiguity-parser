@@ -27,7 +27,7 @@ jobs:
         run: uv python install
 
       - name: Sync development dependencies
-        run: uv sync --locked
+        run: uv sync --locked --group ml
 
       - name: Check code
         run: uv run --locked --no-sync ruff check .
@@ -35,7 +35,7 @@ jobs:
       - name: Check formatting
         run: uv run --locked --no-sync ruff format --check .
 
-      - name: Test corpus and review application
+      - name: Run project tests
         run: uv run --locked --no-sync pytest -q
 
       - name: Check package build

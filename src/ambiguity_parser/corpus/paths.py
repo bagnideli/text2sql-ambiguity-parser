@@ -1,4 +1,4 @@
-"""Переносимые пути от корня проекта без привязки к ОС, пользователю и папке запуска."""
+"""Разрешение переносимых путей к проекту, корпусу и исходным материалам."""
 
 import os
 import re
@@ -7,10 +7,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 def safe_relative(root: Path, value: str) -> Path:
-    """Разрешить относительный путь внутри root, включая проверку символических ссылок.
+    """Вернуть абсолютный путь для переносимого значения value внутри root.
 
-    Формат с / одинаков для метаданных Windows и Linux. Проверяются и исходная
-    запись пути, и фактическое расположение файла после разрешения ссылок.
+    value задан относительно корня и использует /. Проверяются исходное написание
+    и фактическое размещение после разрешения ссылок. Пустое значение, абсолютный
+    путь, переход к родителю и выход за root вызывают ValueError.
     """
     part = PurePosixPath(value)
     if (
@@ -28,17 +29,22 @@ def safe_relative(root: Path, value: str) -> Path:
 
 
 def rule_filename(version: str) -> str:
-    """Построить имя выпуска вида 0.1.md, исключив произвольные пути в поле версии."""
+    """Вернуть имя Markdown-файла для числовой версии правил.
+
+    version содержит группы цифр, разделённые точками, например 0.1.2.
+    Некорректная версия вызывает ValueError.
+    """
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
         raise ValueError("Версия правил должна иметь вид 0.1 или 0.2.1.")
     return f"{version}.md"
 
 
 def discover_root(explicit: Path | None = None) -> Path:
-    """Найти корень: явный путь или окружение, затем расположение пакета и текущая папка.
+    """Найти абсолютный путь корня проекта.
 
-    Поиск от пакета позволяет запускать приложение из другого каталога.
-    --project-root нужен, например, для установки wheel вне клона репозитория.
+    Сначала используется explicit, затем AMBIGUITY_PROJECT_ROOT. Иначе поиск
+    идёт вверх от пакета и от текущей директории до pyproject.toml с именем
+    проекта. При отсутствии корня выбрасывается ValueError.
     """
     configured = explicit or os.environ.get("AMBIGUITY_PROJECT_ROOT")
     if configured:
@@ -55,14 +61,24 @@ def discover_root(explicit: Path | None = None) -> Path:
 
 @dataclass(frozen=True)
 class Paths:
-    """Корень проекта и выбранное хранилище; правила общие для всего проекта."""
+    """Разрешённые пути одного экземпляра хранилища.
+
+    project задаёт корень проекта для исходных данных и общих правил. corpus
+    задаёт каталог рабочих файлов выбранного корпуса. resolve вычисляет эти пути
+    из аргументов или конфигурации окружения.
+    """
 
     project: Path
     corpus: Path
 
     @classmethod
     def resolve(cls, project: Path | None = None, corpus: Path | None = None) -> "Paths":
-        """Разрешить настройки; относительный corpus-dir считается от корня проекта."""
+        """Вернуть Paths из путей project и corpus или настроек окружения.
+
+        project обрабатывается через discover_root. Для corpus по умолчанию берётся
+        AMBIGUITY_CORPUS_DIR или data/interim. Относительный corpus считается
+        от корня проекта.
+        """
         root = discover_root(project)
         chosen = corpus or os.environ.get("AMBIGUITY_CORPUS_DIR", "data/interim")
         location = Path(chosen).expanduser()
@@ -70,5 +86,5 @@ class Paths:
 
     @property
     def rules(self) -> Path:
-        """Единственная папка выпусков правил, отслеживаемая Git независимо от corpus-dir."""
+        """Вернуть путь к общему каталогу docs/annotation_rules в project."""
         return self.project / "docs" / "annotation_rules"

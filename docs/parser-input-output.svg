@@ -19,8 +19,8 @@
   </g>
   <g font-family="Segoe UI, Arial, sans-serif" font-size="18" text-anchor="middle" fill="#0f172a">
     <text x="160" y="65">Запрос пользователя</text>
-    <text x="160" y="157">Схема БД и доступные</text>
-    <text x="160" y="180">знания</text>
+    <text x="160" y="157">DDL схемы БД</text>
+    <text x="160" y="180">и список сведений</text>
     <text x="470" y="117" font-weight="600">Парсер</text>
     <text x="795" y="105">JSON-массив проблем</text>
     <text x="795" y="128" font-size="16">с фрагментами и типами</text>

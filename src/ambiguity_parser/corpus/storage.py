@@ -1,41 +1,48 @@
-"""Файловое хранилище с блокировкой, обнаружением конфликтов и восстановлением.
+"""Чтение и согласованное сохранение четырёх рабочих файлов корпуса.
 
-Перед заменой четырёх файлов прежние данные и журнал сохраняются в .transaction.
-Чтение и запись используют общую блокировку; незавершённая операция обрабатывается
-до чтения корпуса. Перед очисткой фиксируется committed или rolled_back: это
-исключает повторный откат, если удаление резервных файлов прервётся посередине.
+При записи резервные копии и журнал помещаются в .transaction. Общая
+блокировка закрывает чтение и запись на время операции. Незавершённое
+сохранение обнаруживается и обрабатывается при следующем открытии.
+Состояния committed и rolled_back позволяют продолжить прерванную очистку.
 """
 
 import hashlib
 import json
 import os
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 from filelock import FileLock
+from pydantic import TypeAdapter
 
-from .models import Corpus, Family, Record, Schema, SourceRegistry
+from .models import Corpus, Family, Record, SchemaEntry, SourceRegistry
 from .paths import Paths
 
 FILES = ("records.jsonl", "families.jsonl", "sources.json", "schemas.jsonl")
+_SCHEMA_ENTRY = TypeAdapter(SchemaEntry)
 
 
 class ConflictError(ValueError):
-    """Клиент изменял устаревшее состояние; сохранение требует перечитать корпус."""
+    """Запрошенная операция опирается на устаревший отпечаток или редакцию корпуса."""
 
 
 class StorageError(ValueError):
-    """Повреждённое хранилище или сбой восстановления, требующий явного разбора."""
+    """Ошибка чтения, восстановления или завершения файловой операции корпуса.
+
+    Текст сообщения уточняет, когда рабочие данные уже сохранены, а очистку
+    служебных файлов предстоит завершить при следующем обращении.
+    """
 
 
 def serialized(corpus: Corpus) -> dict[str, bytes]:
-    """Подготовить содержимое четырёх файлов в UTF-8 до начала файловой транзакции.
+    """Подготовить четыре файла из модели corpus для файловой транзакции.
 
-    Каждый объект JSONL занимает одну физическую строку; переводы строк внутри
-    запросов и контекста экранируются JSON-сериализатором.
+    Возвращает отображение имени файла в байты UTF-8. Записи, семьи и схемы
+    кодируются как JSONL, реестр источников — как JSON. Переводы строк
+    внутри значений остаются экранированными.
     """
 
     def lines(items: list) -> bytes:
@@ -50,10 +57,11 @@ def serialized(corpus: Corpus) -> dict[str, bytes]:
 
 
 def atomic_write(path: Path, content: bytes) -> None:
-    """Заменить один файл через временный файл в том же каталоге и синхронизацию.
+    """Записать байты content по path, атомарно заменив один файл.
 
-    os.replace заменяет один файл целиком. Согласованность нескольких файлов
-    обеспечивается отдельно журналом Store, а не последовательностью rename.
+    Создаёт недостающие родительские папки. Временный файл записывается
+    и синхронизируется в том же каталоге, затем os.replace заменяет целевой
+    файл. Согласованность нескольких файлов обеспечивается журналом Store.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
@@ -69,7 +77,11 @@ def atomic_write(path: Path, content: bytes) -> None:
 
 
 def sync_directory(path: Path) -> None:
-    """Синхронизировать метаданные каталога на POSIX после замены или удаления файла."""
+    """Синхронизировать метаданные каталога path на POSIX.
+
+    Вызов нужен после создания, замены или удаления файла. На остальных
+    платформах функция сразу возвращает управление.
+    """
     if os.name == "posix":
         descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -79,28 +91,36 @@ def sync_directory(path: Path) -> None:
 
 
 class Store:
-    """Хранилище четырёх файлов; составные операции выполняются внутри locked().
+    """Низкоуровневое хранилище рабочих файлов в Paths.corpus.
 
-    Внешний код обычно использует CorpusService. Методы load, commit и token
-    предполагают, что вызывающий уже удерживает общую блокировку.
+    read возвращает корпус и его отпечаток под общей блокировкой. Для составных
+    операций вызывающий код входит в locked и использует load, token и commit
+    внутри этого контекста. CorpusService добавляет предметные проверки.
     """
 
     def __init__(self, paths: Paths):
+        """Привязать хранилище к разрешённым путям paths. Чтение выполняется позже."""
         self.paths = paths
 
     @contextmanager
     def locked(self) -> Iterator[None]:
-        """Захватить межпроцессную блокировку и завершить восстановление до операции."""
+        """Войти в контекст межпроцессной блокировки выбранного корпуса.
+
+        Создаёт каталог при необходимости, захватывает .corpus.lock и завершает
+        восстановление перед передачей управления. Блокировка удерживается
+        до выхода из контекста. Ожидание ограничено 15 секундами.
+        """
         self.paths.corpus.mkdir(parents=True, exist_ok=True)
         with FileLock(self.paths.corpus / ".corpus.lock", timeout=15):
             self.recover()
             yield
 
     def recover(self) -> None:
-        """Восстановить или дочистить операцию под блокировкой; повторный запуск безопасен.
+        """Завершить прерванное сохранение при уже удерживаемой блокировке.
 
-        prepared требует отката, committed и rolled_back — только очистки.
-        При неудаче восстановления служебные файлы остаются для следующей попытки.
+        Из prepared восстанавливает прежние файлы. Состояния committed и rolled_back
+        требуют только очистки. При проблеме восстановления остатки служебных
+        файлов сохраняются и выбрасывается StorageError.
         """
         self._recover_legacy()
         transaction = self.paths.corpus / ".transaction"
@@ -157,10 +177,11 @@ class Store:
         sync_directory(self.paths.corpus)
 
     def _restore_backup(self, operation: dict, backup: Path, *, check_hashes: bool) -> None:
-        """Проверить полный набор копий, затем восстановить прежние файлы корпуса.
+        """Восстановить прежние файлы по журналу operation и папке backup.
 
-        Отсутствовавшие до первой инициализации файлы удаляются. Для нового формата
-        журнала проверяются SHA-256; старый формат таких сумм не содержит.
+        Сначала читает все нужные копии. При check_hashes сверяет их SHA-256
+        с журналом. Затем заменяет файлы корпуса сохранёнными копиями. Файлы,
+        которых до операции не было, удаляются.
         """
         existed = operation["existed"]
         if not isinstance(existed, dict) or set(existed) != set(FILES):
@@ -212,10 +233,11 @@ class Store:
             ) from exc
 
     def token(self) -> str:
-        """Вычислить отпечаток файлов и правил для обнаружения устаревшей формы.
+        """Вернуть SHA-256 состояния файлов корпуса и выпусков правил.
 
-        Это версия состояния, а не токен авторизации. Добавление ревью или нового
-        выпуска правил тоже делает ранее открытые формы устаревшими.
+        Вызывающий код удерживает блокировку. Изменение любого из четырёх файлов
+        корпуса или файла правил меняет этот отпечаток. Он проверяется при записи,
+        чтобы обработать команды из устаревших форм.
         """
         digest = hashlib.sha256()
         for name in FILES:
@@ -230,10 +252,10 @@ class Store:
         return digest.hexdigest()
 
     def load(self) -> Corpus:
-        """Прочитать корпус под блокировкой, различая пустое и повреждённое хранилище.
+        """Прочитать Corpus при уже удерживаемой блокировке.
 
-        Отсутствие всех четырёх файлов допустимо до инициализации. Отсутствие части
-        файлов или ошибка разбора не маскируются пустым корпусом.
+        Отсутствие всех четырёх файлов даёт пустой Corpus. При частичном наборе,
+        ошибке чтения или нарушении структуры JSON/JSONL выбрасывается StorageError.
         """
         present = [(self.paths.corpus / name).exists() for name in FILES]
         if not any(present):
@@ -241,23 +263,27 @@ class Store:
         if not all(present):
             raise StorageError("Набор файлов корпуса неполон. Восстановите недостающие файлы.")
 
-        def read_lines(name: str, model: type) -> list:
+        def read_lines[Entry](name: str, validate_line: Callable[[str], Entry]) -> list[Entry]:
+            """Разобрать непустые строки файла name указанным валидатором JSON.
+
+            Возвращает список объектов. Ошибка JSONL содержит имя файла и номер строки.
+            """
             rows = []
             for number, line in enumerate(
                 (self.paths.corpus / name).read_text("utf-8").splitlines(), 1
             ):
                 if line.strip():
                     try:
-                        rows.append(model.model_validate_json(line))
+                        rows.append(validate_line(line))
                     except ValueError as exc:
                         raise StorageError(f"{name}, строка {number}: {exc}") from exc
             return rows
 
         try:
             return Corpus(
-                records=read_lines("records.jsonl", Record),
-                families=read_lines("families.jsonl", Family),
-                schemas=read_lines("schemas.jsonl", Schema),
+                records=read_lines("records.jsonl", Record.model_validate_json),
+                families=read_lines("families.jsonl", Family.model_validate_json),
+                schemas=read_lines("schemas.jsonl", _SCHEMA_ENTRY.validate_json),
                 sources=SourceRegistry.model_validate_json(
                     (self.paths.corpus / "sources.json").read_bytes()
                 ),
@@ -266,11 +292,12 @@ class Store:
             raise StorageError(str(exc)) from exc
 
     def commit(self, corpus: Corpus) -> None:
-        """Сохранить корпус под блокировкой с временной копией до завершения операции.
+        """Сохранить проверенный corpus при уже удерживаемой блокировке.
 
-        prepared публикуется после готовности всех копий, committed — после записи
-        всех новых файлов. Ошибка до завершения запускает восстановление. Ошибка
-        последующей очистки сообщается отдельно: новые данные уже сохранены.
+        Записывает прежнее состояние и журнал prepared до замены файлов. После
+        сохранения всех четырёх файлов фиксирует committed. Сбой до этой отметки
+        запускает восстановление. Если после записи не удалось очистить журнал,
+        StorageError сообщает об ошибке очистки уже сохранённого состояния.
         """
         content = serialized(corpus)
         transaction = self.paths.corpus / ".transaction"
@@ -306,12 +333,20 @@ class Store:
             ) from exc
 
     def read(self) -> tuple[Corpus, str]:
-        """Прочитать состояние и его отпечаток в пределах одной блокировки."""
+        """Вернуть согласованную пару (Corpus, отпечаток SHA-256).
+
+        Захватывает блокировку, выполняет восстановление при необходимости
+        и читает данные и их отпечаток в рамках одной операции.
+        """
         with self.locked():
             return self.load(), self.token()
 
     def require_token(self, expected: str) -> None:
-        """Отклонить запись, если состояние изменилось после его получения клиентом."""
+        """Сверить expected с актуальным отпечатком при удерживаемой блокировке.
+
+        expected берётся из предыдущего чтения корпуса. При несовпадении выбрасывает
+        ConflictError до изменения данных.
+        """
         if expected != self.token():
             raise ConflictError(
                 "Корпус изменился после открытия формы. Перечитайте данные перед сохранением."

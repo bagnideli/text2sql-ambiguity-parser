@@ -1,8 +1,8 @@
-"""Структура четырёх файлов корпуса и контракты их вложенных объектов.
+"""Структура записей и реестров рабочего корпуса.
 
-Pydantic проверяет типы и состав полей без неявного преобразования значений.
-Ссылки между объектами, координаты и требования готовности проверяет validation.py:
-структурно корректный черновик может иметь незавершённую разметку.
+Модели Pydantic строго проверяют поля и типы значений. Отдельная проверка
+в validation.py связывает их с реестрами и проверяет требования к границам,
+ревью и готовности записи.
 """
 
 from typing import Annotated, Literal
@@ -13,6 +13,7 @@ PositiveID = Annotated[int, Field(ge=1)]
 NonEmpty = Annotated[str, Field(min_length=1)]
 Status = Literal["draft", "ready_for_review", "needs_revision", "approved", "rejected"]
 ReviewerType = Literal["human", "llm"]
+DescriptionProfile = Literal["ddl_only", "brief", "uniform_detailed", "mixed_detail"]
 IssueType = Literal[
     "lexical_ambiguity",
     "syntactic_ambiguity",
@@ -41,42 +42,81 @@ STATUS_LABELS = {
 
 
 class Model(BaseModel):
-    """Общая строгая модель: опечатки в полях и неверные типы считаются ошибками."""
+    """Базовая модель строгого чтения структур корпуса.
+
+    Pydantic отклоняет неизвестные поля и значения неверного типа. Правила,
+    которые требуют нескольких объектов или исходного запроса, проверяются
+    отдельным валидатором.
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class Context(Model):
-    """Хранимый контекст; полный текст схемы подставляется по schema_id при сборке входа."""
+class HistoricalContext(Model):
+    """Сохранённый контекст редакции до объединения полей.
+
+    schema_id ссылается на описание БД в реестре. business хранит одну строку
+    бизнес-контекста, additional — упорядоченный список текстовых дополнений.
+    Эти поля позволяют прочитать прежний вход и проверить историю ревью.
+    """
 
     schema_id: NonEmpty
     business: str = ""
     additional: list[str] = Field(default_factory=list)
 
 
-class RecordInput(Model):
-    """Точный запрос и предоставленный контекст до преобразования в модельный пример."""
+class HistoricalRecordInput(Model):
+    """Вход исторической редакции с раздельными полями контекста."""
 
     query: str
-    context: Context
+    context: HistoricalContext
+
+    @property
+    def schema_id(self) -> str:
+        """Вернуть ID схемы из вложенного поля исторического контекста."""
+        return self.context.schema_id
+
+
+class RecordInput(Model):
+    """Исходный запрос, ссылка на DDL и сведения, доступные парсеру.
+
+    query хранится дословно и задаёт координаты находок. schema_id ссылается
+    на DDL в реестре. context — упорядоченный список сведений, включая правила
+    из справочника и уточнения пользователя. При отсутствии сведений это [].
+    """
+
+    query: str
+    schema_id: NonEmpty
+    context: list[str] = Field(default_factory=list)
 
 
 class Finding(Model):
-    """Одна локализация проблемы: координаты Unicode, end не включён, классы и вид фрагмента.
+    """Координатный эталон или внутреннее представление одной находки.
 
-    text, prefix и suffix вычисляются из запроса при просмотре или экспорте;
-    их копии не хранятся, чтобы не расходиться с исходным текстом и координатами.
+    start и end — полуоткрытые индексы Unicode в исходном query. type содержит
+    один строковый код класса. location_kind выбирает проблемный фрагмент
+    (problem_span) или якорь недостающего сведения (anchor).
+
+    Для anchor записывается missing_information с описанием недостающего
+    сведения. Для problem_span используется None. При экспорте из координат
+    вычисляются text, prefix и suffix.
     """
 
     start: Annotated[int, Field(ge=0)]
     end: Annotated[int, Field(ge=0)]
     location_kind: Literal["problem_span", "anchor"]
-    types: list[IssueType]
+    type: IssueType
     missing_information: str | None = None
 
 
 class Review(Model):
-    """Решение по редакции-контейнеру; тип проверяющего не выводится из имени или статуса."""
+    """Одно решение проверяющего по конкретной редакции.
+
+    reviewer — отображаемое имя, reviewer_type — human или llm. reviewed_at
+    содержит дату и время ISO 8601 с часовым поясом. decision задаёт решение
+    по редакции, а comment объясняет его. Для доработки и отклонения причина
+    обязательна.
+    """
 
     reviewer: NonEmpty
     reviewer_type: ReviewerType
@@ -86,21 +126,34 @@ class Review(Model):
 
 
 class SourceUse(Model):
-    """Назначение непосредственно использованного ref_id внутри своего семейства."""
+    """Фактическое использование одной подтверждённой ссылки семейства.
+
+    ref_id адресует элемент Family.references в той же семье. used_for хранит
+    назначения, например использование исходной схемы или адаптацию запроса.
+    """
 
     ref_id: PositiveID
     used_for: list[NonEmpty]
 
 
 class RecordRef(Model):
-    """Ссылка на конкретную сохранённую редакцию другого варианта записи."""
+    """Ссылка на запись по двум идентификаторам record_id и revision.
+
+    Позволяет указать конкретную редакцию исходного варианта даже после появления
+    более новой редакции.
+    """
 
     record_id: PositiveID
     revision: PositiveID
 
 
 class Preparation(Model):
-    """Авторство и способ подготовки; changes описывает создание или очередное исправление."""
+    """Авторство и способ подготовки конкретной редакции.
+
+    method указывает способ подготовки, author — автора или исполнителя, author_type
+    различает человека, LLM и смешанную подготовку. changes описывает создание
+    или содержательные правки редакции.
+    """
 
     method: str
     author: str
@@ -109,7 +162,12 @@ class Preparation(Model):
 
 
 class AnnotationNote(Model):
-    """Смысловое обоснование находки по её индексу в текущем массиве target."""
+    """Обоснование одной находки для человеческой проверки.
+
+    target_index — индекс соответствующей Finding в target с нуля. rationale
+    объясняет решение по видимому входу. alternatives перечисляет возможные
+    трактовки, если они уместны.
+    """
 
     target_index: Annotated[int, Field(ge=0)]
     rationale: str
@@ -117,14 +175,25 @@ class AnnotationNote(Model):
 
 
 class AnnotationNotes(Model):
-    """Обоснования находок либо единое объяснение отсутствия проблем для target=[]."""
+    """Обоснования разметки одной редакции.
+
+    items хранит заметки по отдельным находкам. Для пустого target общий вывод
+    записывается в clear_rationale. Черновик с target=None ещё не содержит
+    обоснования разметки.
+    """
 
     items: list[AnnotationNote] = Field(default_factory=list)
     clear_rationale: str | None = None
 
 
 class Metadata(Model):
-    """Происхождение, готовность и проверки записи; эти поля не подаются модели."""
+    """Служебные сведения о редакции для работы с корпусом.
+
+    status и reviews показывают готовность и результаты проверки.
+    annotation_version указывает на выпуск правил. domain, source_uses,
+    derived_from и variant_note описывают область, происхождение и роль варианта.
+    preparation и annotation_notes хранят авторство и обоснования для ревью.
+    """
 
     status: Status = "draft"
     reviews: list[Review] = Field(default_factory=list)
@@ -138,22 +207,31 @@ class Metadata(Model):
 
 
 class Record(Model):
-    """Полная редакция записи, уникальная по паре record_id и revision.
+    """Полное состояние одной редакции запроса в корпусе.
 
-    target=None означает незавершённую разметку; target=[] — явный ответ
-    об отсутствии целевых проблем. Эти состояния не взаимозаменяемы.
+    Пара record_id и revision идентифицирует редакцию. family_id объединяет
+    варианты ситуации. input содержит запрос и доступный контекст, metadata
+    хранит происхождение и ревью.
+
+    target=None означает незавершённую разметку. target=[] означает явный вывод
+    об отсутствии проблем. Непустой target перечисляет эталонные Finding.
     """
 
     record_id: PositiveID
     family_id: PositiveID
     revision: PositiveID
-    input: RecordInput
+    input: RecordInput | HistoricalRecordInput
     target: list[Finding] | None
     metadata: Metadata
 
 
 class Locator(Model):
-    """Точный адрес строки в закреплённом источнике: индекс или значение поля."""
+    """Адрес элемента исходного файла для Reference.
+
+    kind=index использует целочисленный индекс с нуля. kind=field ищет ровно
+    один объект со значением value в поле field. path задаёт шаги к массиву
+    внутри JSON или, для XLSX, имя листа в единственном элементе списка.
+    """
 
     kind: Literal["index", "field"]
     value: str | int
@@ -163,7 +241,13 @@ class Locator(Model):
 
 
 class Reference(Model):
-    """Исходный пример или предполагаемый родственник; ref_id уникален внутри семьи."""
+    """Связь семейства с конкретным примером закреплённого источника.
+
+    ref_id уникален внутри семьи. source_id выбирает закреплённую версию, file
+    считается от её local_root, locator задаёт положение записи внутри файла.
+    relation_status различает подтверждённую связь и кандидата. db_id и note
+    дают дополнительный контекст о найденном исходнике.
+    """
 
     ref_id: PositiveID
     source_id: NonEmpty
@@ -175,7 +259,11 @@ class Reference(Model):
 
 
 class Family(Model):
-    """Связанные варианты одной ситуации и общие ссылки на их происхождение."""
+    """Группа вариантов одной ситуации с общими ссылками на источники.
+
+    Записи ссылаются на family_id. references хранит подтверждённые и возможные
+    родственные примеры этой группы.
+    """
 
     family_id: PositiveID
     description: NonEmpty
@@ -183,36 +271,72 @@ class Family(Model):
 
 
 class Origin(Model):
-    """Исходная БД в конкретной закреплённой версии источника."""
+    """Идентификаторы исходной БД и закреплённого источника для Schema."""
 
     source_id: NonEmpty
     db_id: NonEmpty
 
 
-class Schema(Model):
-    """Неизменяемое описание БД: изменение текста требует нового schema_id."""
+class HistoricalSchema(Model):
+    """Прежнее описание БД, сохранённое для исторических редакций.
+
+    schema_id используется в записях. database хранит полный текст для модели,
+    origins перечисляет исходные БД. description_profile описывает полноту
+    пояснений, superseded_by указывает на заменившее описание, если оно создано.
+    """
 
     schema_id: NonEmpty
     database: NonEmpty
     origins: list[Origin] = Field(default_factory=list)
+    description_profile: DescriptionProfile | None = None
+    superseded_by: NonEmpty | None = None
+
+
+class Schema(Model):
+    """DDL, подставляемый во вход по schema_id.
+
+    ddl хранит исходные объявления структуры вместе с комментариями источника.
+    origins перечисляет исходные БД, superseded_by указывает замену в реестре.
+    """
+
+    schema_id: NonEmpty
+    ddl: NonEmpty
+    origins: list[Origin] = Field(default_factory=list)
+    superseded_by: NonEmpty | None = None
+
+
+type SchemaEntry = Schema | HistoricalSchema
 
 
 class FileHash(Model):
-    """Контрольная сумма файла; path задаётся относительно local_root источника."""
+    """Ожидаемый SHA-256 исходного файла.
+
+    path указан относительно Source.local_root, sha256 хранит 64 строчных
+    шестнадцатеричных символа.
+    """
 
     path: NonEmpty
     sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 
 
 class SourceVersion(Model):
-    """Фиксация исходного материала через полный commit, хеши файлов или оба способа."""
+    """Идентификация одной версии исходного материала.
+
+    commit содержит полный идентификатор версии. files перечисляет контрольные
+    суммы закреплённых файлов. Проверка корпуса требует один из этих способов
+    фиксации или оба сразу.
+    """
 
     commit: str | None = None
     files: list[FileHash] = Field(default_factory=list)
 
 
 class License(Model):
-    """Условия использования отдельного слоя: данных, кода или дополнительной разметки."""
+    """Условия использования области источника, заданной в scope.
+
+    name и url указывают на лицензию или заявление об условиях. note позволяет
+    отдельно записать ограничения для данных, кода или слоя разметки.
+    """
 
     scope: NonEmpty
     name: NonEmpty
@@ -221,7 +345,12 @@ class License(Model):
 
 
 class Source(Model):
-    """Одна закреплённая версия источника с относительным local_root и условиями использования."""
+    """Закреплённая версия внешнего набора данных.
+
+    source_id — ключ реестра, local_root — переносимый путь от корня проекта.
+    version фиксирует содержимое, urls и licenses описывают происхождение
+    и условия использования источника.
+    """
 
     source_id: NonEmpty
     name: NonEmpty
@@ -232,22 +361,34 @@ class Source(Model):
 
 
 class SourceRegistry(Model):
-    """Корневой объект sources.json; версия структуры отделена от версии правил разметки."""
+    """Содержимое файла sources.json со списком закреплённых версий источников.
+
+    format_version относится к структуре реестра. Правила конкретной редакции
+    записи определяет Metadata.annotation_version.
+    """
 
     format_version: Literal["0.1"] = "0.1"
     sources: list[Source] = Field(default_factory=list)
 
 
 class Corpus(Model):
-    """Состояние всех четырёх реестров в памяти, включая предыдущие редакции записей."""
+    """Содержимое четырёх рабочих файлов корпуса в памяти.
+
+    records хранит все редакции, включая исторические. Семейства, источники
+    и схемы позволяют разрешить ссылки из записей. latest выбирает актуальные
+    редакции для очереди и модельного экспорта.
+    """
 
     records: list[Record] = Field(default_factory=list)
     families: list[Family] = Field(default_factory=list)
     sources: SourceRegistry = Field(default_factory=SourceRegistry)
-    schemas: list[Schema] = Field(default_factory=list)
+    schemas: list[SchemaEntry] = Field(default_factory=list)
 
     def latest(self) -> list[Record]:
-        """Вернуть последние редакции по ID без фильтра статуса и отката к старому approved."""
+        """Вернуть редакцию с наибольшим номером revision для каждого record_id.
+
+        Статусы на выбор не влияют. Результат отсортирован по record_id.
+        """
         result: dict[int, Record] = {}
         for record in self.records:
             if (
@@ -257,9 +398,33 @@ class Corpus(Model):
                 result[record.record_id] = record
         return sorted(result.values(), key=lambda record: record.record_id)
 
+    def approvals_before_context_migration(self) -> dict[int, int]:
+        """Вернуть ID принятых записей и их редакции непосредственно до переноса.
+
+        Для каждого ID берётся последняя редакция со старой структурой входа.
+        В результат входят записи, у которых эта редакция принята. Дальнейшие
+        ревью на новом входе не меняют сведения о прежнем принятии.
+        """
+        previous: dict[int, Record] = {}
+        for record in self.records:
+            if isinstance(record.input, HistoricalRecordInput) and (
+                record.record_id not in previous
+                or record.revision > previous[record.record_id].revision
+            ):
+                previous[record.record_id] = record
+        return {
+            record_id: record.revision
+            for record_id, record in previous.items()
+            if record.metadata.status == "approved"
+        }
+
 
 class Diagnostic(Model):
-    """Результат проверки с кодом, адресом поля и уровнем: ошибка или предупреждение."""
+    """Одна диагностическая запись проверки корпуса.
+
+    severity различает блокирующую ошибку и предупреждение. code подходит для
+    машинной обработки, path указывает место в корпусе, message объясняет проблему.
+    """
 
     severity: Literal["error", "warning"]
     code: str

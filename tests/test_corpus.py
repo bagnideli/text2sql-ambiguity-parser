@@ -53,7 +53,7 @@ def test_history_review_and_export_latest_only(service, record):
     exported = export_examples(corpus)
     assert len(exported) == 1
     assert "metadata" not in exported[0]
-    assert "schema_id" not in exported[0]["input"]["context"]
+    assert set(exported[0]["input"]) == {"query", "ddl", "context"}
     assert exported[0]["target"][0]["text"] == "недавние"
     assert "start" not in exported[0]["target"][0]
     changed = record.model_copy(deep=True)
@@ -118,8 +118,63 @@ def test_schema_immutable(service, record):
     service.save_record(record, token(service))
     with pytest.raises(ValueError, match="неизменяемы"):
         service.save_registry(
-            "schemas", {"schema_id": "test_1", "database": "changed", "origins": []}, token(service)
+            "schemas", {"schema_id": "test_1", "ddl": "changed", "origins": []}, token(service)
         )
+
+
+@pytest.mark.parametrize(
+    ("successor", "second_successor", "code"),
+    [
+        ("missing", None, "schema_successor_missing"),
+        ("test_1", None, "schema_successor_cycle"),
+        ("test_2", "test_1", "schema_successor_cycle"),
+    ],
+)
+def test_invalid_schema_replacement_chain(service, successor, second_successor, code):
+    """Проверить диагностику отсутствующего преемника, ссылки схемы на себя и цикла."""
+    corpus, _ = service.store.read()
+    original = corpus.schemas[0]
+    second = original.model_copy(update={"schema_id": "test_2", "superseded_by": second_successor})
+    service.save_registry("schemas", second.model_dump(), token(service))
+    changed = original.model_copy(update={"superseded_by": successor})
+    with pytest.raises(CorpusValidationError) as exc:
+        service.save_registry("schemas", changed.model_dump(), token(service))
+    assert [item.code for item in exc.value.diagnostics] == [code]
+
+
+def test_schema_history_and_final_replacement(service, record):
+    """Проверить сохранение схемы в истории и ссылку на конечную замену в диагностике."""
+    corpus, _ = service.store.read()
+    original = corpus.schemas[0]
+    service.save_record(record, token(service))
+    middle = original.model_copy(update={"schema_id": "test_2"})
+    replacement = original.model_copy(
+        update={
+            "schema_id": "test_3",
+            "ddl": "CREATE TABLE orders (id INTEGER, customer_id INTEGER);",
+        }
+    )
+    for schema in (middle, replacement):
+        service.save_registry("schemas", schema.model_dump(), token(service))
+    record.revision = 2
+    record.input.schema_id = replacement.schema_id
+    service.save_record(record, token(service))
+    for schema, successor in ((original, middle), (middle, replacement)):
+        value = schema.model_dump() | {"superseded_by": successor.schema_id}
+        service.save_registry("schemas", value, token(service))
+    service.save_registry("schemas", original.model_dump(exclude={"superseded_by"}), token(service))
+
+    corpus, _ = service.store.read()
+    assert not validate(corpus, service.store.paths)
+    assert assemble_input(corpus.records[0], corpus)["ddl"] == original.ddl
+    assert corpus.schemas[0].superseded_by == middle.schema_id
+    record.record_id = 2
+    record.revision = 1
+    record.input.schema_id = original.schema_id
+    diagnostics = service.import_batch(Corpus(records=[record]), token(service), preview=True)
+    assert [item.code for item in diagnostics] == ["schema_superseded"]
+    assert "«test_1»" in diagnostics[0].message
+    assert "«test_3»" in diagnostics[0].message
 
 
 def test_review_reason_required(service, record):
@@ -136,12 +191,11 @@ def test_review_reason_required(service, record):
     [
         (lambda r: setattr(r.target[0], "end", 999), "span_bounds"),
         (lambda r: setattr(r.target[0], "start", r.target[0].end), "span_bounds"),
-        (lambda r: r.target[0].types.append("semantic_ambiguity"), "finding_types"),
         (lambda r: setattr(r.target[0], "location_kind", "anchor"), "missing_information"),
         (lambda r: r.metadata.annotation_notes.items.clear(), "rationale_missing"),
         (lambda r: setattr(r, "target", None), "unfinished_target"),
         (lambda r: setattr(r.metadata, "annotation_version", "9.9"), "rules_missing"),
-        (lambda r: setattr(r.input.context, "schema_id", "absent"), "schema_missing"),
+        (lambda r: setattr(r.input, "schema_id", "absent"), "schema_missing"),
     ],
 )
 def test_invalid_records_block_save(service, record, mutation, code):
@@ -151,6 +205,22 @@ def test_invalid_records_block_save(service, record, mutation, code):
         service.save_record(record, token(service))
     assert code in {d.code for d in error.value.diagnostics}
     assert service.store.read()[0].records == []
+
+
+@pytest.mark.parametrize(
+    "classification",
+    [
+        {"types": ["semantic_ambiguity"]},
+        {"type": ["semantic_ambiguity"]},
+        {"type": "unknown_class"},
+    ],
+)
+def test_finding_requires_one_known_class(classification):
+    """Проверить строковый класс и отклонить прежнюю форму со списком."""
+    with pytest.raises(ValidationError):
+        Finding.model_validate(
+            {"start": 0, "end": 1, "location_kind": "problem_span", **classification}
+        )
 
 
 def test_draft_null_is_not_clear_and_can_be_saved(service, record):
@@ -179,7 +249,7 @@ def test_clear_answer_needs_rationale(service, record):
 def test_overlap_and_distinct_repeated_spans_allowed(service, record):
     """Реальные пересечения разных находок допустимы и не считаются дублями автоматически."""
     record.target.append(
-        Finding(start=7, end=21, location_kind="problem_span", types=["intent_ambiguity"])
+        Finding(start=7, end=21, location_kind="problem_span", type="intent_ambiguity")
     )
     note = record.metadata.annotation_notes.items[0].model_copy(deep=True)
     note.target_index = 1
@@ -226,7 +296,7 @@ def test_quotes_round_trip_unicode_and_repeats(query, text, index):
         start=start,
         end=start + len(text),
         location_kind="problem_span",
-        types=["semantic_ambiguity"],
+        type="semantic_ambiguity",
     )
     value = quote(query, issue, window=2)
     assert resolve_quote(query, value["text"], value["prefix"], value["suffix"]) == (
@@ -243,17 +313,14 @@ def test_ambiguous_and_absent_quotes_are_errors():
 
 
 def test_input_preserves_complete_context(service, record):
-    """При сборке входа ID заменяется схемой, бизнес-контекст и дополнения сохраняются целиком."""
-    record.input.context.business = "Полное определение"
-    record.input.context.additional = ["Пояснение"]
-    result = assemble_input(record, service.store.read()[0])
+    """DDL и список сведений подставляются целиком, в исходном порядке и с пробелами."""
+    record.input.context = ["Полное определение", "Первое предложение.\nВторое.  "]
+    corpus, _ = service.store.read()
+    result = assemble_input(record, corpus)
     assert result == {
         "query": record.input.query,
-        "context": {
-            "database": "orders(id, created_at, paid_at)",
-            "business": "Полное определение",
-            "additional": ["Пояснение"],
-        },
+        "ddl": corpus.schemas[0].ddl,
+        "context": ["Полное определение", "Первое предложение.\nВторое.  "],
     }
 
 
@@ -423,6 +490,7 @@ def test_parallel_rule_publication_uses_one_project_lock(service):
     second_token = token(second)
 
     def publish(args):
+        """Вернуть исход попытки публикации одной версии через отдельное хранилище."""
         writer, expected, content = args
         try:
             writer.publish_rules("0.2", content, expected)
@@ -465,6 +533,7 @@ def test_multi_file_failure_rolls_back(service, record, monkeypatch):
     failed = False
 
     def fail_once(path: Path, content: bytes):
+        """Остановить первую замену families.jsonl после записи первого файла корпуса."""
         nonlocal failed
         if path == service.store.paths.corpus / "families.jsonl" and not failed:
             failed = True
@@ -559,6 +628,7 @@ def test_failed_preparation_cleans_up_without_changing_corpus(service, record, m
     real_write = storage.atomic_write
 
     def fail_backup(path, content):
+        """Имитировать сбой при подготовке резервной копии до изменения файлов корпуса."""
         if path.parent.name == "backup":
             raise OSError("Simulated backup preparation failure")
         real_write(path, content)
@@ -575,6 +645,7 @@ def test_interrupted_commit_cleanup_keeps_new_data(service, record, monkeypatch)
     root = service.store.paths.corpus
 
     def stop_cleanup(transaction):
+        """Удалить одну копию и прервать очистку уже сохранённой транзакции."""
         (transaction / "backup/records.jsonl").unlink()
         raise OSError("Simulated interruption during cleanup")
 
@@ -599,6 +670,7 @@ def test_interrupted_rollback_cleanup_does_not_repeat_restore(service, record, m
     failed = False
 
     def fail_once(path, content):
+        """Имитировать сбой при первой замене families.jsonl."""
         nonlocal failed
         if path == root / "families.jsonl" and not failed:
             failed = True
@@ -606,6 +678,7 @@ def test_interrupted_rollback_cleanup_does_not_repeat_restore(service, record, m
         real_write(path, content)
 
     def stop_cleanup(transaction):
+        """Прервать очистку после завершённого отката и удаления одной копии."""
         (transaction / "backup/records.jsonl").unlink()
         raise OSError("Simulated cleanup failure after rollback")
 
@@ -628,6 +701,7 @@ def test_incomplete_backup_is_preserved_without_partial_restore(service, record,
     real_write = storage.atomic_write
 
     def fail_write(path, content):
+        """Имитировать сбой при записи families.jsonl в ходе сохранения корпуса."""
         if path == root / "families.jsonl":
             raise OSError("Simulated crash")
         real_write(path, content)
@@ -683,6 +757,7 @@ def test_failed_first_initialization_removes_partial_files(tmp_path, monkeypatch
     failed = False
 
     def fail_once(path, content):
+        """Прервать первую инициализацию на записи families.jsonl."""
         nonlocal failed
         if path == store.paths.corpus / "families.jsonl" and not failed:
             failed = True
@@ -714,6 +789,7 @@ def test_parallel_writers_cannot_lose_a_record(service, record):
     other.record_id = 2
 
     def save(item):
+        """Попытаться записать item с общим отпечатком двух конкурирующих команд."""
         try:
             service.save_record(item, expected)
             return "saved"

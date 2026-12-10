@@ -5,9 +5,13 @@ const nameKey = value => cleanName(value).toLowerCase();
 const validType = type => type === "human" || type === "llm";
 
 /**
- * Собрать варианты из предустановок, корпуса и памяти этого браузера.
- * Ключ включает тип проверяющего: одинаковое имя человека и LLM не сливается.
- * При различиях только в регистре или пробелах сохраняется первый известный вариант.
+ * Вернуть подсказки для автора и проверяющего в новых действиях.
+ *
+ * corpus предоставляет сохранённые ревью и авторство, remembered содержит
+ * формы из localStorage, current — текущий выбор. Результат — список объектов
+ * с reviewer и reviewer_type. Учитываются типы human и llm. Совпадающие имена
+ * одного типа сравниваются без учёта регистра и лишних пробелов, а в списке
+ * остаётся первый известный вариант.
  */
 export function identityChoices(corpus, remembered, current) {
   const candidates = [...builtins];
@@ -30,13 +34,23 @@ export function identityChoices(corpus, remembered, current) {
   return [...result.values()];
 }
 
-/** Использовать известное написание имени или подготовить новый вариант без лишних пробелов. */
+/**
+ * Вернуть объект проверяющего для выбранных name и type.
+ *
+ * Использует написание из choices при совпадении нормализованного имени и типа.
+ * Для нового имени нормализует пробелы и сохраняет переданный тип.
+ */
 export function canonicalIdentity(name, type, choices) {
   const match = choices.find(item=>item.reviewer_type === type && nameKey(item.reviewer) === nameKey(name));
   return match || {reviewer:cleanName(name), reviewer_type:type};
 }
 
-/** Определить тип по имени только при единственном совпадении; неоднозначность не угадывается. */
+/**
+ * Вернуть подсказку по name, если среди choices есть ровно одно совпадение.
+ *
+ * Сравнивает имя без учёта регистра и лишних пробелов. При отсутствии
+ * или нескольких совпадениях возвращает null.
+ */
 export function uniqueIdentityMatch(name, choices) {
   const matches = choices.filter(item=>nameKey(item.reviewer) === nameKey(name));
   return matches.length === 1 ? matches[0] : null;
