@@ -53,7 +53,7 @@ class SnapshotExample:
         target. Находки в target представлены цитатами с окружением по контракту
         парсера. Координаты можно восстановить по input.query.
         """
-        row = {
+        row: dict[str, object] = {
             "record_id": self.record_id,
             "revision": self.revision,
             "family_id": self.family_id,
@@ -207,7 +207,11 @@ def find_context_contrast_pairs(examples: Sequence[SnapshotExample]) -> tuple[tu
     for item in sorted(examples, key=lambda x: x.record_id):
         visible = item.visible
         current = "ddl" in visible
-        schema_text = visible["ddl"] if current else visible["context"]["database"]
+        schema_text = (
+            item.current_input()["ddl"]
+            if current
+            else cast(HistoricalVisibleInput, visible)["context"]["database"]
+        )
         groups[item.family_id, visible["query"], current, schema_text].append(item)
     return tuple(
         (left.record_id, right.record_id)

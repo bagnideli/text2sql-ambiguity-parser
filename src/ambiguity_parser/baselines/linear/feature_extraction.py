@@ -152,8 +152,8 @@ def prepare_query_features(
     fragments = [candidate.text for candidate in candidates]
     windows = [candidate.window for candidate in candidates]
 
-    schema_scores = ()
-    diagnostics = ()
+    schema_scores: tuple[np.ndarray, ...] = ()
+    diagnostics: tuple[SchemaDiagnostic, ...] = ()
     if matcher is not None:
         schema = extract_schema_columns(item["ddl"])
         schema_scores = matcher.similarities(schema, fragments, windows)

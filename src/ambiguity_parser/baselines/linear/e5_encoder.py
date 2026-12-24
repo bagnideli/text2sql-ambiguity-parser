@@ -29,15 +29,30 @@ class E5Encoder:
         загруженных весов. threads задаёт число потоков ONNX для отдельной операции.
         Длина входа токенизатора ограничена 512 токенами.
         """
-        options = {
-            "repo_id": MODEL_ID,
-            "revision": MODEL_REVISION,
-            "cache_dir": cache_dir,
-            "local_files_only": local_files_only,
-            "token": False,
-        }
-        tokenizer_file = hf_hub_download(filename="tokenizer.json", **options)
-        model_file = hf_hub_download(filename="onnx/model.onnx", **options)
+
+        def resolve(name: str) -> str:
+            return hf_hub_download(
+                MODEL_ID,
+                name,
+                revision=MODEL_REVISION,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                token=False,
+            )
+
+        self._initialize(resolve("tokenizer.json"), resolve("onnx/model.onnx"), threads)
+
+    @classmethod
+    def from_directory(cls, directory: Path, *, threads: int = 4) -> "E5Encoder":
+        """Открыть проверенные файлы установки напрямую, без обращения к Hub."""
+        encoder = cls.__new__(cls)
+        encoder._initialize(
+            str(directory / "tokenizer.json"), str(directory / "onnx/model.onnx"), threads
+        )
+        return encoder
+
+    def _initialize(self, tokenizer_file: str, model_file: str, threads: int) -> None:
+        """Подготовить токенизатор и ONNX для обоих способов получения файлов."""
         self.tokenizer = Tokenizer.from_file(tokenizer_file)
         pad = next(t for t in ("<pad>", "[PAD]") if self.tokenizer.token_to_id(t) is not None)
         self.tokenizer.enable_padding(pad_token=pad, pad_id=self.tokenizer.token_to_id(pad))

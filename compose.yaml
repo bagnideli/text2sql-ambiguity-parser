@@ -1,0 +1,68 @@
+name: ambiguity-parser
+
+x-postgres: &postgres
+  POSTGRES_DB: ${POSTGRES_DB:-parser}
+  POSTGRES_USER: ${POSTGRES_USER:-parser}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+x-app: &app
+  image: ${COMPOSE_PROJECT_NAME}-parser:local
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: *postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-parser}", "-d", "${POSTGRES_DB:-parser}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  prepare:
+    <<: *app
+    build: .
+    environment:
+      <<: *postgres
+      POSTGRES_HOST: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - model_storage:/app/models
+    command: ["sh", "-ec", "parser-install && alembic upgrade head"]
+
+  parser-api:
+    <<: *app
+    pull_policy: never
+    environment:
+      <<: *postgres
+      POSTGRES_HOST: postgres
+      API_USERNAME: ${API_USERNAME:-admin}
+      API_PASSWORD: ${API_PASSWORD:?Set API_PASSWORD in .env}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      JWT_TTL_MINUTES: ${JWT_TTL_MINUTES:-30}
+      HF_HUB_OFFLINE: "1"
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    volumes:
+      - model_storage:/app/models:ro
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 12s
+
+volumes:
+  model_storage:
+  postgres_data:

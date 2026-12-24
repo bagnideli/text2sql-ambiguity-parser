@@ -188,7 +188,7 @@ def grouped_fold_indices(
 
 
 def _suggest_hyperparameters(
-    trial: optuna.Trial, defaults: BaselineParameters, tune_window: bool
+    trial: optuna.Trial | optuna.trial.FixedTrial, defaults: BaselineParameters, tune_window: bool
 ) -> BaselineParameters:
     """Собрать BaselineParameters для пробы Optuna trial поверх defaults.
 
@@ -196,17 +196,21 @@ def _suggest_hyperparameters(
     токенизации и ранжирования. Длина окна подбирается при tune_window=True.
     """
     feat = defaults.features
-    changes = {
-        "context_scores": trial.suggest_int("context_scores", 1, 3),
-        "context_texts": trial.suggest_int("context_texts", 1, 3),
-    }
+    feat = replace(
+        feat,
+        context_scores=trial.suggest_int("context_scores", 1, 3),
+        context_texts=trial.suggest_int("context_texts", 1, 3),
+    )
     if feat.use_schema:
-        changes["schema_scores"] = trial.suggest_int("schema_scores", 1, 3)
-        changes["schema_cutoff"] = trial.suggest_float("schema_cutoff", 0.70, 0.95, step=0.025)
+        feat = replace(
+            feat,
+            schema_scores=trial.suggest_int("schema_scores", 1, 3),
+            schema_cutoff=trial.suggest_float("schema_cutoff", 0.70, 0.95, step=0.025),
+        )
     if tune_window:
-        changes["max_words"] = trial.suggest_int("max_words", 1, max(4, feat.max_words))
+        feat = replace(feat, max_words=trial.suggest_int("max_words", 1, max(4, feat.max_words)))
     return BaselineParameters(
-        replace(feat, **changes),
+        feat,
         SpanClassifierOptions(
             c=trial.suggest_float("c", 0.01, 30, log=True),
             balanced=trial.suggest_categorical("balanced", [True, False]),
@@ -267,7 +271,7 @@ def _tune_on_inner_folds(
     def objective(trial: optuna.Trial) -> float:
         """Обучить внутренние модели для trial и вернуть macro-F1 общих прогнозов."""
         params = _suggest_hyperparameters(trial, defaults, tune_window)
-        predictions = []
+        predictions: list[EvaluationCase] = []
         for train_indices, validation_indices in folds:
             model = dataset.fit(params, train_indices)
             predictions.extend(item.case for item in dataset.predict(model, validation_indices))
@@ -352,7 +356,7 @@ def _collect_schema_diagnostics(
     набору ошибок на уникальный текст схемы и ID первого примера с этой схемой.
     """
     seen = set()
-    result = []
+    result: list[dict] = []
     for example, item in zip(dataset.examples, dataset.prepare(max_words), strict=True):
         ddl = example.current_input()["ddl"]
         if ddl in seen:
@@ -398,7 +402,7 @@ def run_cross_validation(
     snapshot.write(output / "snapshot.json")
     started = perf_counter()
     folds_report = []
-    results = {}
+    results: dict[int, QueryPrediction] = {}
     prepared_seconds = perf_counter()
     dataset.prepare(defaults.features.max_words)
     prepared_seconds = perf_counter() - prepared_seconds

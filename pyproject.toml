@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+parser-install = "ambiguity_parser.inference.install:main"
 corpus-splits = "ambiguity_parser.corpus.splits.cli:main"
 corpus-review = "ambiguity_parser.review_app.app:main"
 
@@ -29,6 +30,8 @@ module-name = "ambiguity_parser"
 dev = [
     "ruff>=0.12,<1",
     "pytest>=8.3,<10",
+    "mypy>=1.15,<2",
+    "types-openpyxl",
     "httpx>=0.28,<1",
 ]
 eda = [
@@ -40,17 +43,48 @@ eda = [
 ]
 
 ml = [
+    {include-group = "inference"},
+    "optuna>=4.2,<6",
+]
+api = [
+    {include-group = "inference"},
+    "sqlalchemy>=2.0.36,<2.1",
+    "alembic>=1.14,<2",
+    "psycopg[binary]>=3.2,<4",
+    "pyjwt>=2.10.1,<3",
+    "pydantic-settings>=2.7,<3",
+    "python-multipart>=0.0.20,<1",
+]
+inference = [
     "huggingface-hub>=0.33,<2",
     "joblib>=1.4,<2",
     "numpy>=1.26,<3",
     "onnxruntime>=1.20,<2",
-    "optuna>=4.2,<6",
     "pymorphy3>=2.0.6,<3",
     "scikit-learn>=1.6,<2",
     "scipy>=1.13,<2",
     "sqlglot>=30.37,<31",
     "tokenizers>=0.21,<1",
 ]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "tests", "migrations", "scripts"]
+plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["ambiguity_parser.api.*", "ambiguity_parser.inference.*"]
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["pymorphy3", "onnxruntime", "joblib", "scipy.*", "sklearn.*"]
+ignore_missing_imports = true
+
+[tool.pydantic-mypy]
+init_typed = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

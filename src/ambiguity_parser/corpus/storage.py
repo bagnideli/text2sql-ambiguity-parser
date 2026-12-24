@@ -83,7 +83,7 @@ def sync_directory(path: Path) -> None:
     платформах функция сразу возвращает управление.
     """
     if os.name == "posix":
-        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(descriptor)
         finally:
@@ -305,15 +305,17 @@ class Store:
         sync_directory(self.paths.corpus)
         backup = transaction / "backup"
         journal = transaction / "journal.json"
-        operation = {"state": "prepared", "existed": {}, "sha256": {}}
+        existed: dict[str, bool] = {}
+        checksums: dict[str, str] = {}
+        operation = {"state": "prepared", "existed": existed, "sha256": checksums}
         try:
             backup.mkdir()
             for name in FILES:
                 original = self.paths.corpus / name
-                operation["existed"][name] = original.exists()
+                existed[name] = original.exists()
                 if original.exists():
                     previous = original.read_bytes()
-                    operation["sha256"][name] = hashlib.sha256(previous).hexdigest()
+                    checksums[name] = hashlib.sha256(previous).hexdigest()
                     atomic_write(backup / name, previous)
             atomic_write(journal, json.dumps(operation).encode("utf-8"))
             for name, data in content.items():

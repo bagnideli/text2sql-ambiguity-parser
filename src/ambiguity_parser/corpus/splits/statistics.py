@@ -4,9 +4,9 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import TypedDict, cast
 
-from ..export import assemble_input
+from ..export import VisibleInput, assemble_input
 from ..models import ISSUE_LABELS, Corpus, Record
-from .models import SELECTIONS, Selection, SplitPlan
+from .models import SELECTIONS, SplitPlan
 from .validation import approved_records
 
 
@@ -43,16 +43,15 @@ def profiles(corpus: Corpus, batches: dict[int, str]) -> dict[int, Profile]:
         f.family_id: {ref.source_id for ref in f.references if ref.relation_status == "confirmed"}
         for f in corpus.families
     }
-    rows = [(r, assemble_input(r, corpus)) for r in approved_records(corpus)]
-    bare = {
-        (r.family_id, v["query"], v["ddl"]): _signature(r)
-        for r, v in rows
-        if "ddl" in v and not v["context"]
-    }
+    rows: list[tuple[Record, VisibleInput]] = []
+    for record in approved_records(corpus):
+        entry = assemble_input(record, corpus)
+        if "ddl" not in entry:
+            raise ValueError(f"У записи №{record.record_id} устаревший формат входа.")
+        rows.append((record, cast(VisibleInput, entry)))
+    bare = {(r.family_id, v["query"], v["ddl"]): _signature(r) for r, v in rows if not v["context"]}
     result: dict[int, Profile] = {}
     for r, visible in rows:
-        if "ddl" not in visible:
-            raise ValueError(f"У записи №{r.record_id} устаревший формат входа.")
         profile = result.setdefault(r.family_id, Profile(Counter(), set()))
         ddl = visible["ddl"]
         query = visible["query"]
@@ -82,7 +81,7 @@ def profiles(corpus: Corpus, batches: dict[int, str]) -> dict[int, Profile]:
     # Для повторяемых DDL учитываем концентрацию записей на одной схеме.
     frequency = Counter(s for profile in result.values() for s in profile.schemas)
     for r, v in rows:
-        if "ddl" in v and frequency[v["ddl"]] > 1:
+        if frequency[v["ddl"]] > 1:
             result[r.family_id].counts["repeated_schema"] += 1
     return result
 
@@ -104,7 +103,7 @@ def summarize(data: dict[int, Profile], plan: SplitPlan) -> Summary:
             if (
                 name == "total"
                 or (name == "unassigned" and family not in plan.assignments)
-                or (name in SELECTIONS and plan.includes(family, cast(Selection, name)))
+                or (name in SELECTIONS and plan.includes(family, name))
             ):
                 counts.update(profile.counts)
                 counts["families"] += 1

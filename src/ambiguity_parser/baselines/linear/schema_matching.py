@@ -4,12 +4,18 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal, Protocol
 
 import numpy as np
 from sqlglot import exp, parse_one
 from sqlglot.errors import SqlglotError
 
-from .e5_encoder import E5Encoder
+
+class Encoder(Protocol):
+    """Требования к кодированию текста для сопоставления колонок схемы."""
+
+    def encode(self, texts: Sequence[str], role: Literal["query", "passage"]) -> np.ndarray: ...
+
 
 _IDENTIFIER = r'"(?:""|[^"])*"|\x60(?:\x60\x60|[^\x60])*\x60|\[[^\]]+\]|[^\W\d]\w*'
 _COMMENT = r"--[^\r\n]*|/\*[\s\S]*?\*/"
@@ -168,7 +174,7 @@ def extract_schema_columns(database: str) -> ParsedSchema:
     Возвращает ParsedSchema с колонками и замечаниями. Если колонок нет, результат
     содержит диагностику no_columns.
     """
-    columns = []
+    columns: list[SchemaColumn] = []
     diagnostics = []
     previous_end = 0
     for header in _CREATE_TABLE_OR_COMMENT.finditer(database):
@@ -209,7 +215,7 @@ class SchemaMatcher:
     кодируются с разными ролями одной модели.
     """
 
-    def __init__(self, encoder: E5Encoder) -> None:
+    def __init__(self, encoder: Encoder) -> None:
         """Сохранить общий encoder для сравнений с колонками схемы."""
         self.encoder = encoder
 

@@ -1,0 +1,26 @@
+default_model = "linear_baseline"
+
+[[models]]
+id = "linear_baseline"
+adapter = "linear"
+display_name = "Linear Baseline"
+version = "1.0.0"
+description = "Логистическая регрессия, TF-IDF и леммы. E5 ранжирует контекст. Признаки DDL отключены."
+
+[[models.files]]
+path = "model.joblib"
+url = "https://github.com/bagnideli/text2sql-ambiguity-parser/releases/download/baseline-v1.0.0/model.joblib"
+sha256 = "5479a21aca423aab9da176d907cd15261b0da1abad8012125eb9280b6a513461"
+size = 2595731
+
+[[models.files]]
+path = "tokenizer.json"
+url = "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/tokenizer.json"
+sha256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+size = 17082730
+
+[[models.files]]
+path = "onnx/model.onnx"
+url = "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx/model.onnx"
+sha256 = "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
+size = 470268510

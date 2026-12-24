@@ -180,7 +180,7 @@ class CorpusService:
         При изменении элемент и связи с корпусом проверяются в глубоком режиме.
         При успехе обновлённый реестр сохраняется.
         """
-        models = {
+        models: dict[str, tuple[type[Family] | type[Schema] | type[Source], str]] = {
             "families": (Family, "family_id"),
             "schemas": (Schema, "schema_id"),
             "sources": (Source, "source_id"),
@@ -192,10 +192,12 @@ class CorpusService:
         with self.store.locked():
             self.store.require_token(expected)
             corpus = self.store.load()
-            collection = corpus.sources.sources if kind == "sources" else getattr(corpus, kind)
+            collection: list = (
+                corpus.sources.sources if kind == "sources" else getattr(corpus, kind)
+            )
             old = next((row for row in collection if getattr(row, key) == getattr(item, key)), None)
             if old is not None and kind == "schemas":
-                if not isinstance(old, Schema):
+                if not isinstance(old, Schema) or not isinstance(item, Schema):
                     raise ValueError("Схема хранится в истории. Для новой схемы создайте новый ID.")
                 if old.ddl != item.ddl or old.origins != item.origins:
                     raise ValueError("DDL и происхождение схемы неизменяемы. Создайте новый ID.")
@@ -206,7 +208,7 @@ class CorpusService:
                     return
                 if kind == "sources":
                     raise ValueError("Версии источников неизменяемы. Создайте новый ID.")
-                if kind == "families":
+                if isinstance(item, Family) and isinstance(old, Family):
                     old_refs = {ref.ref_id: ref for ref in old.references}
                     new_refs = {ref.ref_id: ref for ref in item.references}
                     identity_fields = {"note", "relation_status"}

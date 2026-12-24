@@ -1,0 +1,14 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!src/ambiguity_parser/
+!src/ambiguity_parser/**/*.py
+!src/ambiguity_parser/inference/models.toml
+!alembic.ini
+!migrations/
+!migrations/**/
+!migrations/**/*.py
+!migrations/script.py.mako

@@ -149,6 +149,7 @@ def test_snapshot_development_reviewers_and_no_test(store, tmp_path):
     restored = CorpusSnapshot.read(snapshot)
     assert restored == both
     restored.check_development()
+    assert restored.split_plan is not None
     restored.split_plan.assignments[restored.examples[0].family_id] = "test"
     with pytest.raises(ValueError, match="Development"):
         restored.check_development()

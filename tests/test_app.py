@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from ambiguity_parser.corpus.models import HistoricalRecordInput, HistoricalSchema, Review
+from ambiguity_parser.corpus.models import (
+    HistoricalContext,
+    HistoricalRecordInput,
+    HistoricalSchema,
+    Review,
+)
 from ambiguity_parser.review_app.app import create_app
 
 
@@ -157,7 +162,7 @@ def test_http_shows_approval_of_historical_input_without_exporting_it(client, se
     archived = record.model_copy(deep=True)
     archived.input = HistoricalRecordInput(
         query=record.input.query,
-        context={"schema_id": "old_schema", "business": "Правило", "additional": []},
+        context=HistoricalContext(schema_id="old_schema", business="Правило", additional=[]),
     )
     archived.metadata.status = "approved"
     archived.metadata.reviews = [

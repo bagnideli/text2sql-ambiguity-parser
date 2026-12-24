@@ -7,10 +7,10 @@
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, cast
 
 from ambiguity_parser.corpus.export import LocalizationError, resolve_quote
-from ambiguity_parser.corpus.models import ISSUE_LABELS, Finding
+from ambiguity_parser.corpus.models import ISSUE_LABELS, Finding, IssueType
 
 _FIELDS = frozenset({"text", "prefix", "suffix", "location_kind", "type", "missing_information"})
 
@@ -118,8 +118,8 @@ def parse_prediction_output(query: str, raw: Any) -> ParsedPredictions:
             Finding(
                 start=start,
                 end=end,
-                location_kind=kind,
-                type=label,
+                location_kind=cast(Literal["problem_span", "anchor"], kind),
+                type=cast(IssueType, label),
                 missing_information=description,
             )
         )

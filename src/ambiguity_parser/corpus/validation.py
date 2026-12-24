@@ -10,6 +10,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime
+from typing import Literal
 
 from .export import assemble_input
 from .models import Corpus, Diagnostic, HistoricalRecordInput, HistoricalSchema, Record, SchemaEntry
@@ -88,7 +89,9 @@ def validate(
     """
     findings: list[Diagnostic] = []
 
-    def emit(code: str, path: str, message: str, severity: str = "error") -> None:
+    def emit(
+        code: str, path: str, message: str, severity: Literal["error", "warning"] = "error"
+    ) -> None:
         findings.append(Diagnostic(severity=severity, code=code, path=path, message=message))
 
     def unique(values: list, path: str) -> None:
@@ -188,15 +191,15 @@ def validate(
     for record in corpus.records:
         path = f"records/{record.record_id}/revisions/{record.revision}"
         histories.setdefault(record.record_id, []).append(record)
-        family = families.get(record.family_id)
-        if family is None:
+        record_family = families.get(record.family_id)
+        if record_family is None:
             emit("family_missing", path, "Семейство не найдено.")
         schema_id = record.input.schema_id
-        schema = schemas.get(schema_id)
+        record_schema = schemas.get(schema_id)
         historical = isinstance(record.input, HistoricalRecordInput)
-        if schema is None:
+        if record_schema is None:
             emit("schema_missing", path, "Схема БД не найдена.")
-        elif historical != isinstance(schema, HistoricalSchema):
+        elif historical != isinstance(record_schema, HistoricalSchema):
             emit("schema_format", path, "Формат схемы должен соответствовать формату входа.")
         elif (record.record_id, record.revision) in current_keys:
             successor = replacements[schema_id]
@@ -219,7 +222,7 @@ def validate(
                 emit("rules_missing", path, "Файл указанной версии правил не найден.")
         except ValueError as exc:
             emit("rules_version", path, str(exc))
-        references = {ref.ref_id: ref for ref in family.references} if family else {}
+        references = {ref.ref_id: ref for ref in record_family.references} if record_family else {}
         unique([use.ref_id for use in record.metadata.source_uses], f"{path}/source_uses")
         for use in record.metadata.source_uses:
             if use.ref_id not in references:
@@ -279,9 +282,10 @@ def validate(
     # Для этой диагностики учитываются текущие записи, а не их прежние редакции.
     seen_inputs: dict[str, Record] = {}
     for record in latest:
-        schema = schemas.get(record.input.schema_id)
-        if schema is None or (
-            isinstance(record.input, HistoricalRecordInput) != isinstance(schema, HistoricalSchema)
+        record_schema = schemas.get(record.input.schema_id)
+        if record_schema is None or (
+            isinstance(record.input, HistoricalRecordInput)
+            != isinstance(record_schema, HistoricalSchema)
         ):
             continue
         serialized = json.dumps(assemble_input(record, corpus), ensure_ascii=False, sort_keys=True)

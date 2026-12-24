@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 
 from ambiguity_parser.corpus.export import quote
-from ambiguity_parser.corpus.models import ISSUE_LABELS, Finding
+from ambiguity_parser.corpus.models import ISSUE_LABELS, Finding, IssueType
 
 from .candidate_generation import CandidateSpan
 from .feature_extraction import (
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from .e5_encoder import E5Encoder
 
-CLASSES = tuple(ISSUE_LABELS)
+CLASSES = cast(tuple[IssueType, ...], tuple(ISSUE_LABELS))
 _FEATURE_FORMAT_VERSION = 2
 
 
@@ -57,7 +57,7 @@ class _ScoredCandidate:
     """Окно запроса с выбранным классом label и его оценкой score для отбора."""
 
     candidate: CandidateSpan
-    label: str
+    label: IssueType
     score: float
 
 
@@ -189,14 +189,14 @@ class LinearSpanClassifier:
         matrix = self.features.transform(items)
         if matrix.shape[0] == 0:
             raise ValueError("В обучающей части нет кандидатных фрагментов.")
-        labels = []
+        labels: list[list[bool]] = []
         for item, target in zip(items, targets, strict=True):
             gold = {(finding.start, finding.end, finding.type) for finding in target}
             labels.extend(
                 [(*candidate.span, label) in gold for label in CLASSES]
                 for candidate in item.candidates
             )
-        targets_by_class = np.asarray(labels, dtype=bool)
+        targets_by_class = np.asarray(labels, dtype=np.bool_)
 
         for index, label in enumerate(CLASSES):
             values = targets_by_class[:, index]
