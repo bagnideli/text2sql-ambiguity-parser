@@ -5,6 +5,7 @@
  * копию записи в браузере. Команды сохранения передают данные и отпечаток
  * состояния серверу, который проверяет и записывает их.
  */
+import {showSplits} from "./splits.js";
 import {selectionOffsets, slicePoints} from "./quotes.js";
 import {identityChoices, canonicalIdentity, uniqueIdentityMatch} from "./identities.js";
 
@@ -545,9 +546,10 @@ function showRegistry(value) {
 function checksPage() {
   setPageTitle("Проверки и экспорт");
   app.innerHTML = heading("Проверки и экспорт", "Техническая целостность, состояние корпуса и подготовка модельных примеров.",'<button data-action="validate">Проверить корпус</button><button data-action="validate-deep">Проверить исходники и суммы</button>')
-    + `<div class="stats">${[["Редакций в истории",state.stats.revisions],["Схем БД",state.stats.schemas],["Без проблем · []",state.stats.clear],["Не завершено · null",state.stats.unfinished]].map(([label,n])=>`<div class="stat"><span>${label}</span><strong>${n}</strong></div>`).join("")}</div>
+    + `<div class="stats">${[["Редакций в истории",state.stats.revisions],["Всего в реестре схем",state.stats.schemas],["Без проблем · []",state.stats.clear],["Не завершено · null",state.stats.unfinished]].map(([label,n])=>`<div class="stat"><span>${label}</span><strong>${n}</strong></div>`).join("")}</div>
     <div class="two"><section class="panel"><h2>Классы в текущих записях</h2>${Object.entries(state.labels.types).map(([key,label])=>`<div class="list-row"><span>${esc(label)}</span><strong>${state.stats.classes[key] || 0}</strong></div>`).join("")}</section>
-    <section class="panel"><h2>Выгрузка</h2><p class="hint">Модельный JSONL содержит только input и target. Берутся последние принятые редакции; старые approved не подставляются вместо текущего черновика. Разбиение train/dev/test здесь не выполняется.</p><label class="checkbox"><input type="checkbox" id="human-only"> Только с последним принятием человеком</label><button class="primary" data-action="export">Скачать модельные примеры</button><div class="split-line"></div><h3>Резервная копия</h3><p class="hint">Полная история, реестры и правила. Это отдельная копия для хранения, не обучающие данные. Временная копия в .transaction/ нужна для восстановления прерванного сохранения и удаляется после завершения операции.</p><a class="button" href="/api/backup" download>Скачать полную копию</a></section></div>
+    <section class="panel"><h2>Выгрузка</h2><p class="hint">Модельный JSONL содержит только input и target. Выгружаются все текущие принятые редакции, включая Test. Для обучения скачайте Train или Development в разделе <a href="#splits">«Выборки»</a>.</p><label class="checkbox"><input type="checkbox" id="human-only"> Только с последним принятием человеком</label><button class="primary" data-action="export">Скачать модельные примеры</button><div class="split-line"></div><h3>Резервная копия</h3><p class="hint">Полная история, реестры, правила и разбиение на выборки. Это отдельная копия для хранения, не обучающие данные. Временная копия в .transaction/ нужна для восстановления прерванного сохранения и удаляется после завершения операции.</p><a class="button" href="/api/backup" download>Скачать полную копию</a></section></div>
+    <p class="banner">Актуальные схемы · ${state.stats.active_schemas} &nbsp; / &nbsp; Исторические · ${state.stats.historical_schemas} &nbsp; / &nbsp; Уникальные DDL в текущих записях · ${state.stats.unique_ddl}</p>
     <section class="panel"><h2>Результаты проверок</h2><div id="all-diagnostics">${diagnosticsHTML(state.diagnostics)}</div></section>
     <section class="panel"><h2>Импорт подготовленной партии</h2><p class="hint">JSON-объект с records, families, schemas и sources (format_version / sources). Указывайте только новые сущности и новые полные редакции; история не перезаписывается. Пример структуры можно получить из API /api/state → corpus. Сначала выполняется просмотр без записи.</p>
       <label>Файл партии<input type="file" id="import-file" accept=".json,application/json"></label>
@@ -587,6 +589,10 @@ async function render() {
   else if (page === "family") familiesPage(id);
   else if (page === "history") historyPage(id);
   else if (page === "registries") registriesPage(id);
+  else if (page === "splits") {
+    setPageTitle("Выборки");
+    await showSplits({app, api, esc, heading, notify, state, load, render});
+  }
   else if (page === "checks") checksPage();
   else if (page === "rules") await rulesPage();
   else queue();
@@ -694,6 +700,7 @@ document.addEventListener("click", async event=>{
 });
 
 app.addEventListener("input", event=>{
+  if (event.target.closest("#split-view")) return;
   const id=event.target.id;
   if (["author","author-type","method","changes"].includes(id)) preparationTouched=true;
   if (id.startsWith("filter-")) { filters[id.slice(7)]=event.target.value; renderQueueRows(); return; }
@@ -707,6 +714,7 @@ app.addEventListener("input", event=>{
 });
 
 app.addEventListener("change", async event=>{
+  if (event.target.closest("#split-view")) return;
   const id=event.target.id;
   if (["author","author-type","method","changes"].includes(id)) preparationTouched=true;
   try {

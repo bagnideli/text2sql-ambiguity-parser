@@ -22,10 +22,14 @@ from ambiguity_parser.corpus.models import (
     Model,
     Record,
     Review,
+    Schema,
 )
 from ambiguity_parser.corpus.paths import rule_filename
 from ambiguity_parser.corpus.service import ensure_valid
 from ambiguity_parser.corpus.source_refs import locate
+from ambiguity_parser.corpus.splits.models import Reviewer, Selection
+from ambiguity_parser.corpus.splits.service import export_selection, inspect_splits
+from ambiguity_parser.corpus.splits.storage import read_plan
 from ambiguity_parser.corpus.validation import validate
 
 router = APIRouter(prefix="/api")
@@ -121,6 +125,8 @@ def snapshot(request: Request) -> dict:
     store = request.app.state.service.store
     corpus, token = store.read()
     latest = corpus.latest()
+    used_ids = {r.input.schema_id for r in latest}
+    active = [s for s in corpus.schemas if isinstance(s, Schema) and not s.superseded_by]
     diagnostics = validate(corpus, store.paths)
     return {
         "token": token,
@@ -138,6 +144,9 @@ def snapshot(request: Request) -> dict:
             "revisions": len(corpus.records),
             "families": len(corpus.families),
             "schemas": len(corpus.schemas),
+            "active_schemas": len(active),
+            "historical_schemas": sum(bool(s.superseded_by) for s in corpus.schemas),
+            "unique_ddl": len({s.ddl for s in active if s.schema_id in used_ids}),
             "statuses": dict(Counter(r.metadata.status for r in latest)),
             "classes": dict(Counter(f.type for r in latest for f in r.target or [])),
             "clear": sum(r.target == [] for r in latest),
@@ -309,19 +318,50 @@ def export(request: Request, human_only: bool = False) -> Response:
     )
 
 
+class ConfirmSplits(Model):
+    """Отпечаток просмотренного предложения, включая состав корпуса и назначения."""
+
+    confirmation: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+@router.get("/splits")
+def splits(request: Request, preview: bool = False) -> dict:
+    """Проверить связи и вернуть состав выборок, при preview также новый план."""
+    return inspect_splits(request.app.state.service.store, preview=preview)
+
+
+@router.post("/splits")
+def apply_splits(body: ConfirmSplits, request: Request) -> dict:
+    """Сохранить только ранее просмотренное разбиение при неизменном состоянии."""
+    return inspect_splits(request.app.state.service.store, preview=True, confirm=body.confirmation)
+
+
+@router.get("/splits/export")
+def split_export(request: Request, selection: Selection, reviewer: Reviewer = "all") -> Response:
+    """Скачать одну выборку в модельном формате по последним принятым редакциям."""
+    return Response(
+        export_selection(request.app.state.service.store, selection, reviewer),
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": f'attachment; filename="{selection}-{reviewer}.jsonl"'},
+    )
+
+
 @router.get("/backup")
 def download_backup(request: Request) -> Response:
     """Вернуть JSON-копию рабочего корпуса для ручного хранения.
 
-    В corpus-backup.json входят все редакции, реестры, тексты правил и время
+    В corpus-backup.json входят все редакции, реестры, выборки, тексты правил и время
     создания файла. Входные материалы источников остаются в своих каталогах.
     """
     store = request.app.state.service.store
-    corpus, _ = store.read()
-    rules = {path.stem: path.read_text("utf-8") for path in store.paths.rules.glob("*.md")}
+    with store.locked():
+        corpus = store.load()
+        plan = read_plan(store)
+        rules = {path.stem: path.read_text("utf-8") for path in store.paths.rules.glob("*.md")}
     content = {
         "corpus": corpus.model_dump(),
         "rules": rules,
+        "splits": plan.model_dump(mode="json"),
         "created_at": datetime.now().astimezone().isoformat(),
     }
     return Response(

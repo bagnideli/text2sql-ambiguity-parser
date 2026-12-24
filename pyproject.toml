@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+corpus-splits = "ambiguity_parser.corpus.splits.cli:main"
 corpus-review = "ambiguity_parser.review_app.app:main"
 
 [build-system]

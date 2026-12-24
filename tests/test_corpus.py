@@ -335,7 +335,7 @@ def test_source_csv_multiline_locator_and_field(tmp_path):
     """Индекс CSV означает запись таблицы, а безымянный столбец может служить точным ID."""
     (tmp_path / "raw").mkdir()
     (tmp_path / "raw" / "source.csv").write_text(
-        ',question\n0,"a\nb"\n1,second\n', encoding="utf-8"
+        ',question\n0,"a\nb"\n1,second\n', encoding="utf-8", newline="\n"
     )
     source = Source(
         source_id="v1",

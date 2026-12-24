@@ -1,0 +1,18 @@
+/* Сравнение выборок сохраняет одинаковую шкалу 0–100 % во всех столбцах. */
+#split-view .split-scroll { overflow-x:auto; }
+#split-view table { width:100%; min-width:630px; font-variant-numeric:tabular-nums; }
+#split-view th:first-child { width:32%; }
+#split-view td { vertical-align:middle; padding:11px 14px; }
+#split-view td:first-child { overflow-wrap:anywhere; }
+#split-view td:not(:first-child) { width:17%; }
+#split-view td small { margin-left:6px; white-space:nowrap; }
+#split-view meter { display:block; width:100%; height:12px; accent-color:var(--green); }
+#split-view meter::-webkit-meter-optimum-value { background:var(--green); }
+#split-view meter::-moz-meter-bar { background:var(--green); }
+#split-view details[open] summary { margin-bottom:12px; }
+#split-view .split-cards strong { font-variant-numeric:tabular-nums; }
+#split-view .list-row a { overflow-wrap:anywhere; }
+#split-view [hidden] { display:none; }
+#split-view .panel .tag { margin:3px; }
+@media (max-width:740px) { #split-view .split-cards { grid-template-columns:1fr 1fr; } }
+@media (max-width:430px) { #split-view .split-cards { grid-template-columns:1fr; } }

@@ -384,6 +384,9 @@ def run_cross_validation(
     внешних моделей. После оценки подбирает параметры и обучает model.joblib
     на всём снимке.
     """
+    snapshot.check_development()
+    if tuple(dataset.examples) != snapshot.examples:
+        raise ValueError("Данные обучения не совпадают со снимком.")
     examples = snapshot.examples
     group_ids = {item.group_id for item in examples if item.family_id in options.design_families}
     design = tuple(i for i, item in enumerate(examples) if item.group_id in group_ids)
@@ -457,6 +460,8 @@ def run_cross_validation(
         output / "manifest.json",
         {
             "corpus_token": snapshot.corpus_token,
+            "selection": "development",
+            "reviewer": snapshot.reviewer,
             "configuration": {**asdict(options), "selection_metric": "flexible.macro_f1"},
             "defaults": asdict(defaults),
             "encoder": (
@@ -492,6 +497,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path)
     parser.add_argument("--corpus-dir", type=Path)
+    parser.add_argument(
+        "--reviewer",
+        choices=("all", "human", "llm"),
+        help="Автор последнего принятия в Development (по умолчанию все).",
+    )
     parser.add_argument(
         "--snapshot", type=Path, help="Повторить прогон по уже зафиксированному JSON."
     )
@@ -530,18 +540,21 @@ def main() -> None:
         parser.error("Нужны неотрицательное число проб и не менее двух фолдов.")
 
     paths = Paths.resolve(args.project_root, args.corpus_dir)
+    if args.snapshot and args.reviewer:
+        parser.error("Фильтр ревью задаётся только при создании снимка.")
     snapshot = (
         CorpusSnapshot.read(args.snapshot)
         if args.snapshot
-        else capture_approved_snapshot(Store(paths))
+        else capture_approved_snapshot(Store(paths), reviewer=args.reviewer or "all")
     )
     if not snapshot.examples:
-        parser.error("В снимке нет актуальных записей, принятых человеком.")
+        parser.error("В Development нет принятых записей для выбранного фильтра.")
     if any("ddl" not in example.visible for example in snapshot.examples):
         parser.error(
             "Снимок прежнего формата можно оценить по сохранённым прогнозам. "
             "Для обучения нужен снимок с DDL и единым контекстом."
         )
+    snapshot.check_development()
     absent = set(args.design_family) - {item.family_id for item in snapshot.examples}
     if absent:
         parser.error(f"У указанных семейств нет записей в снимке: {sorted(absent)}.")

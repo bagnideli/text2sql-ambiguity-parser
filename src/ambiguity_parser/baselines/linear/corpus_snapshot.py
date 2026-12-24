@@ -21,8 +21,9 @@ from ambiguity_parser.corpus.export import (
     assemble_input,
     quote,
 )
-from ambiguity_parser.corpus.models import Corpus, Finding
-from ambiguity_parser.corpus.service import ensure_valid
+from ambiguity_parser.corpus.models import Finding
+from ambiguity_parser.corpus.splits.models import Reviewer, SplitPlan
+from ambiguity_parser.corpus.splits.service import selection_data
 from ambiguity_parser.corpus.storage import Store
 from ambiguity_parser.evaluation.prediction_validation import parse_prediction_output
 
@@ -79,11 +80,32 @@ class CorpusSnapshot:
     """Принятые примеры и отпечаток состояния корпуса, из которого они собраны.
 
     examples хранит последовательность SnapshotExample с группами для разбиения.
-    corpus_token связывает выгрузку с конкретным состоянием файлов корпуса.
+    corpus_token связывает выгрузку с состоянием файлов корпуса. split_plan
+    фиксирует назначения на момент обучения, reviewer — фильтр по последнему
+    принятию. Исторический снимок без назначений доступен только для чтения.
     """
 
     corpus_token: str
     examples: tuple[SnapshotExample, ...]
+    split_plan: SplitPlan | None = None
+    reviewer: Reviewer = "all"
+
+    def check_development(self) -> None:
+        """Запретить обучение на тесте, смешанных группах и непроверенном снимке."""
+        if self.split_plan is None:
+            raise ValueError("Для обучения нужен снимок с распределением семейств.")
+        seen: set[int] = set()
+        groups: dict[int, int] = {}
+        for example in self.examples:
+            if self.split_plan.assignments.get(example.group_id) == "test":
+                raise ValueError(f"Группа №{example.group_id} вне Development.")
+            if not self.split_plan.includes(example.family_id, "development"):
+                raise ValueError(f"Семейство №{example.family_id} вне Development.")
+            if example.record_id in seen:
+                raise ValueError(f"Повтор записи №{example.record_id} в снимке.")
+            seen.add(example.record_id)
+            if groups.setdefault(example.family_id, example.group_id) != example.group_id:
+                raise ValueError(f"Семейство №{example.family_id} разделено между группами.")
 
     def write(self, path: Path) -> None:
         """Записать снимок в UTF-8 JSON по пути path.
@@ -94,6 +116,8 @@ class CorpusSnapshot:
         payload = {
             "corpus_token": self.corpus_token,
             "examples": [example.as_json() for example in self.examples],
+            "split_plan": self.split_plan.model_dump(mode="json") if self.split_plan else None,
+            "reviewer": self.reviewer,
         }
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -123,87 +147,24 @@ class CorpusSnapshot:
                     gold.findings,
                 )
             )
-        return cls(data["corpus_token"], tuple(examples))
+        plan = data.get("split_plan")
+        if data.get("reviewer", "all") not in ("all", "human", "llm"):
+            raise ValueError("В снимке указан неизвестный фильтр принятия.")
+        return cls(
+            data["corpus_token"],
+            tuple(examples),
+            SplitPlan.model_validate(plan) if plan is not None else None,
+            data.get("reviewer", "all"),
+        )
 
 
-def _group_related_families(corpus: Corpus) -> dict[int, int]:
-    """Построить отображение family_id в общую группу для разбиения.
+def capture_approved_snapshot(store: Store, *, reviewer: Reviewer = "all") -> CorpusSnapshot:
+    """Собрать только принятые примеры Development с планом и текущими группами.
 
-    Для последних редакций corpus связывает семейства по подтверждённым исходным
-    ситуациям, derived_from и полностью одинаковому видимому входу. Подтверждённая
-    ссылка только на схему исключается. Возвращает ID группы для каждого семейства.
+    По умолчанию учитывает все принятия. human и llm фильтруют по последнему
+    решению о текущей редакции. Неполное или конфликтующее разбиение блокирует снимок.
     """
-    parents = {family.family_id: family.family_id for family in corpus.families}
-
-    def group_root(family_id: int) -> int:
-        """Найти корень группы по family_id, сокращая путь в parents."""
-        while parents[family_id] != family_id:
-            parents[family_id] = parents[parents[family_id]]
-            family_id = parents[family_id]
-        return family_id
-
-    def merge_groups(left: int, right: int) -> None:
-        """Объединить группы двух семейств, выбрав меньший ID корня."""
-        a, b = sorted((group_root(left), group_root(right)))
-        parents[b] = a
-
-    records = corpus.latest()
-    uses: dict[tuple[int, int], set[str]] = defaultdict(set)
-    for record in records:
-        for use in record.metadata.source_uses:
-            uses[record.family_id, use.ref_id].update(use.used_for)
-    by_reference = {}
-    for family in corpus.families:
-        for ref in family.references:
-            if (
-                ref.relation_status != "confirmed"
-                or ref.locator.field in ("db_id", "database_id")
-                or uses[family.family_id, ref.ref_id] == {"schema"}
-            ):
-                continue
-            key = (
-                ref.source_id,
-                ref.file,
-                ref.locator.kind,
-                ref.locator.field,
-                ref.locator.value,
-                tuple(ref.locator.path),
-            )
-            previous = by_reference.setdefault(key, family.family_id)
-            merge_groups(previous, family.family_id)
-
-    records_by_id = {record.record_id: record for record in records}
-    inputs = {}
-    for record in records:
-        if record.metadata.derived_from is not None:
-            relative = records_by_id.get(record.metadata.derived_from.record_id)
-            if relative is not None:
-                merge_groups(record.family_id, relative.family_id)
-        visible = assemble_input(record, corpus)
-        key = json.dumps(visible, ensure_ascii=False, sort_keys=True)
-        previous = inputs.setdefault(key, record.family_id)
-        merge_groups(previous, record.family_id)
-    return {family_id: group_root(family_id) for family_id in parents}
-
-
-def capture_approved_snapshot(store: Store) -> CorpusSnapshot:
-    """Собрать снимок принятых человеком записей из хранилища store.
-
-    Читает согласованные файлы корпуса и их отпечаток через Store.read, затем
-    проверяет прочитанное состояние и вычисляет группы. В итог входят последние
-    редакции со статусом approved и последним ревью человека.
-
-    Возвращает CorpusSnapshot с видимым входом и эталоном каждого примера.
-    """
-    corpus, token = store.read()
-    ensure_valid(corpus, store)
-    grouped = _group_related_families(corpus)
-    approved = [
-        record
-        for record in corpus.latest()
-        if record.metadata.status == "approved"
-        and record.metadata.reviews[-1].reviewer_type == "human"
-    ]
+    corpus, token, plan, grouped, approved = selection_data(store, "development", reviewer)
     examples = []
     for record in approved:
         if record.target is None:
@@ -219,7 +180,7 @@ def capture_approved_snapshot(store: Store) -> CorpusSnapshot:
                 tuple(record.target),
             )
         )
-    return CorpusSnapshot(token, tuple(examples))
+    return CorpusSnapshot(token, tuple(examples), plan, reviewer)
 
 
 def _finding_signature(example: SnapshotExample) -> tuple:
