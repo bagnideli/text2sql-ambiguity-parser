@@ -68,6 +68,7 @@ def locate(project: Path, source: Source, reference: Reference) -> Any:
             )
         finally:
             workbook.close()
+    data: Any
     if suffix == ".csv":
         # BOM допускается; newline="" оставляет обработку переводов строк CSV-парсеру.
         with path.open(encoding="utf-8-sig", newline="") as stream:

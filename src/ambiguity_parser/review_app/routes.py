@@ -14,7 +14,12 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import Field
 
-from ambiguity_parser.corpus.export import assemble_input, export_examples
+from ambiguity_parser.corpus.export import (
+    HistoricalVisibleInput,
+    VisibleInput,
+    assemble_input,
+    export_examples,
+)
 from ambiguity_parser.corpus.models import (
     ISSUE_LABELS,
     STATUS_LABELS,
@@ -256,7 +261,7 @@ def validation(request: Request, deep: bool = False) -> dict:
 
 
 @router.get("/records/{record_id}/input")
-def record_input(record_id: int, request: Request) -> dict:
+def record_input(record_id: int, request: Request) -> VisibleInput | HistoricalVisibleInput:
     """Вернуть точный модельный вход последней редакции record_id.
 
     DDL подставляется по schema_id из реестра. Неизвестный record_id даёт

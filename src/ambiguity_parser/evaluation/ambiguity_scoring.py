@@ -142,8 +142,12 @@ def _score_classes(cases: Sequence[_ScoredCase], *, flexible: bool) -> dict:
     assessed = [report for report in classes.values() if report["support"]]
     total_tp = tp.total()
     return {
-        "macro_f1": mean(report["f1"] for report in assessed) if assessed else None,
-        "macro_f2": mean(report["f2"] for report in assessed) if assessed else None,
+        "macro_f1": mean(report["f1"] for report in assessed if report["f1"] is not None)
+        if assessed
+        else None,
+        "macro_f2": mean(report["f2"] for report in assessed if report["f2"] is not None)
+        if assessed
+        else None,
         "evaluated_class_count": len(assessed),
         "tp": total_tp,
         "fp": fp.total(),

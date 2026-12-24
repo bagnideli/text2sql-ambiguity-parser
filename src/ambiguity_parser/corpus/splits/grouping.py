@@ -33,7 +33,7 @@ def group_related_families(corpus: Corpus) -> dict[int, int]:
     for record in records:
         for use in record.metadata.source_uses:
             uses[record.family_id, use.ref_id].update(use.used_for)
-    by_reference = {}
+    by_reference: dict[tuple[object, ...], int] = {}
     for family in corpus.families:
         for ref in family.references:
             if (
@@ -54,14 +54,14 @@ def group_related_families(corpus: Corpus) -> dict[int, int]:
             merge_groups(previous, family.family_id)
 
     records_by_id = {record.record_id: record for record in records}
-    inputs = {}
+    inputs: dict[str, int] = {}
     for record in records:
         if record.metadata.derived_from is not None:
             relative = records_by_id.get(record.metadata.derived_from.record_id)
             if relative is not None:
                 merge_groups(record.family_id, relative.family_id)
         visible = assemble_input(record, corpus)
-        key = json.dumps(visible, ensure_ascii=False, sort_keys=True)
-        previous = inputs.setdefault(key, record.family_id)
+        input_key = json.dumps(visible, ensure_ascii=False, sort_keys=True)
+        previous = inputs.setdefault(input_key, record.family_id)
         merge_groups(previous, record.family_id)
     return {family_id: group_root(family_id) for family_id in parents}

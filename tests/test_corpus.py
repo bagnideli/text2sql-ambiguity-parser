@@ -21,7 +21,16 @@ from ambiguity_parser.corpus.export import (
     quote,
     resolve_quote,
 )
-from ambiguity_parser.corpus.models import Corpus, Finding, RecordRef, Reference, Review, Source
+from ambiguity_parser.corpus.models import (
+    Corpus,
+    Finding,
+    Locator,
+    RecordRef,
+    Reference,
+    Review,
+    Source,
+    SourceVersion,
+)
 from ambiguity_parser.corpus.paths import Paths, safe_relative
 from ambiguity_parser.corpus.service import CorpusValidationError
 from ambiguity_parser.corpus.source_refs import locate
@@ -166,7 +175,7 @@ def test_schema_history_and_final_replacement(service, record):
 
     corpus, _ = service.store.read()
     assert not validate(corpus, service.store.paths)
-    assert assemble_input(corpus.records[0], corpus)["ddl"] == original.ddl
+    assert assemble_input(corpus.records[0], corpus).get("ddl") == original.ddl
     assert corpus.schemas[0].superseded_by == middle.schema_id
     record.record_id = 2
     record.revision = 1
@@ -342,14 +351,14 @@ def test_source_csv_multiline_locator_and_field(tmp_path):
         name="Test",
         urls=[],
         local_root="raw",
-        version={"commit": "a" * 40},
+        version=SourceVersion(commit="a" * 40),
         licenses=[],
     )
     reference = Reference(
         ref_id=1,
         source_id="v1",
         file="source.csv",
-        locator={"kind": "index", "value": 1},
+        locator=Locator(kind="index", value=1),
         relation_status="confirmed",
         note="Test",
     )
@@ -380,14 +389,14 @@ def test_corrupt_xlsx_produces_validation_error(tmp_path):
         name="Fixture",
         urls=[],
         local_root=".",
-        version={"commit": "a" * 40},
+        version=SourceVersion(commit="a" * 40),
         licenses=[],
     )
     reference = Reference(
         ref_id=1,
         source_id="xlsx",
         file="broken.xlsx",
-        locator={"kind": "index", "value": 1, "path": ["Sheet1"]},
+        locator=Locator(kind="index", value=1, path=["Sheet1"]),
         relation_status="confirmed",
         note="Test",
     )
@@ -401,6 +410,7 @@ def test_source_xlsx_locator_preserves_row_number_and_formula(tmp_path):
 
     workbook = Workbook()
     sheet = workbook.active
+    assert sheet is not None
     sheet.title = "Sheet1"
     sheet.append(["id", "query"])
     sheet.append(["A", "😀 Русский вопрос"])
@@ -414,14 +424,14 @@ def test_source_xlsx_locator_preserves_row_number_and_formula(tmp_path):
         name="Fixture",
         urls=[],
         local_root=".",
-        version={"commit": "a" * 40},
+        version=SourceVersion(commit="a" * 40),
         licenses=[],
     )
     reference = Reference(
         ref_id=1,
         source_id="xlsx",
         file="rows.xlsx",
-        locator={"kind": "index", "value": 1, "path": ["Sheet1"]},
+        locator=Locator(kind="index", value=1, path=["Sheet1"]),
         relation_status="confirmed",
         note="Test",
     )
@@ -857,7 +867,7 @@ def test_confirm_candidate_keeps_exact_locator(service, tmp_path):
         "licenses": [{"scope": "data", "name": "Not established", "url": None, "note": "Test"}],
     }
     service.save_registry("sources", source, token(service))
-    family = {
+    family: dict = {
         "family_id": 2,
         "description": "Second fixture family",
         "references": [

@@ -191,7 +191,7 @@ def test_snapshot_round_trip_and_related_groups_are_kept_together(tmp_path):
     CorpusSnapshot("token", examples).write(path)
     restored = CorpusSnapshot.read(path)
     assert restored.examples == examples
-    seen = []
+    seen: list[int] = []
     for training, validation in grouped_fold_indices(examples, tuple(range(6)), 3):
         assert not {examples[i].group_id for i in training}.intersection(
             examples[i].group_id for i in validation
