@@ -11,7 +11,27 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    env:
+      POSTGRES_DB: parser_test
+      POSTGRES_USER: parser
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: "5432"
+      POSTGRES_PASSWORD: "ci-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral"
+      RUN_POSTGRES_TESTS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: parser_test
+          POSTGRES_USER: parser
+          POSTGRES_PASSWORD: "ci-${{ github.run_id }}-${{ github.run_attempt }}-ephemeral"
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U parser -d parser_test"
+          --health-interval 3s --health-timeout 3s --health-retries 20
 
     steps:
       - name: Check out repository
@@ -27,7 +47,7 @@ jobs:
         run: uv python install
 
       - name: Sync development dependencies
-        run: uv sync --locked --group ml
+        run: uv sync --locked --group ml --group api
 
       - name: Check code
         run: uv run --locked --no-sync ruff check .
@@ -35,8 +55,24 @@ jobs:
       - name: Check formatting
         run: uv run --locked --no-sync ruff format --check .
 
+      - name: Check types
+        run: uv run --locked --no-sync mypy
+
+      - name: Test upgrade, schema consistency and rollback on a disposable database
+        run: |
+          uv run --locked --no-sync alembic upgrade head
+          uv run --locked --no-sync alembic check
+          uv run --locked --no-sync alembic downgrade base
+          uv run --locked --no-sync alembic upgrade head
+
       - name: Run project tests
         run: uv run --locked --no-sync pytest -q
 
       - name: Check package build
         run: uv build
+
+      - name: Build the non-root service without model weights
+        run: |
+          python scripts/init_env.py
+          docker compose config --quiet
+          docker compose build prepare

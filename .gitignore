@@ -20,6 +20,8 @@ dist/
 # Local settings and credentials
 .env
 .env.*
+!.env.example
+/models/
 .vscode/
 .idea/
 .DS_Store
